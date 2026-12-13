@@ -19,7 +19,7 @@ That boots `UnrealEditor-Cmd` against the host project, runs every test under th
 Result: succeeded=34 failed=0 notRun=0
 ```
 
-Overridable params: `-EnginePath`, `-Project`, `-Filter`. The raw incantation, if the script isn't handy:
+The engine is resolved from the project's `EngineAssociation` (a registered source build or a launcher install); tests target UE 5.9 (`ue5.8` branch for 5.8). Overridable params: `-EnginePath`, `-Project`, `-Filter`. The raw incantation, if the script isn't handy:
 
 ```powershell
 & "<UE>\Engine\Binaries\Win64\UnrealEditor-Cmd.exe" "<project>.uproject" `

@@ -862,17 +862,17 @@ static FString BoundHint(const FString& Bound)
 {
 	if (Bound == TEXT("GPU"))
 	{
-		return TEXT("GPU-bound. NOW it is worth profiling the GPU: StartTrace (channels frame,gpu,cpu), then 'r.ProfileGPU.ShowUI 0' + 'ProfileGPU' and read the pass breakdown from the log. Levers: shadows (Virtual Shadow Maps), Lumen GI/reflections, translucency, post-process, ScreenPercentage. Confirm with the resolution test: 'r.ScreenPercentage 50' should noticeably raise FPS if truly GPU-bound.");
+		return TEXT("GPU-bound. NOW it is worth profiling the GPU: GpuProfilerToolset.TriggerGPUProfile (Epic PerfToolset) returns the per-pass GPU tree directly; for a whole run, open the .utrace in UnrealInsightsMCP (trace_gpu_overview). Levers: shadows (Virtual Shadow Maps), Lumen GI/reflections, translucency, post-process, ScreenPercentage. Confirm with the resolution test: 'r.ScreenPercentage 50' should noticeably raise FPS if truly GPU-bound.");
 	}
 	if (Bound == TEXT("RenderThread"))
 	{
-		return TEXT("CPU render-thread bound. Usual cause: too many draw calls / primitives, or many dynamic shadow-casting lights. Check 'stat scenerendering'. Levers: merge/instance meshes, enable Nanite, cut dynamic lights and per-light shadows. NOTE: dropping r.ScreenPercentage will NOT help a render-thread-bound frame.");
+		return TEXT("CPU render-thread bound. Usual cause: too many draw calls / primitives, or many dynamic shadow-casting lights. Check draw calls / primitives with StatsToolset.GetStatCounters('STATGROUP_SceneRendering') (Epic PerfToolset; console: 'stat scenerendering'). Levers: merge/instance meshes, enable Nanite, cut dynamic lights and per-light shadows. NOTE: dropping r.ScreenPercentage will NOT help a render-thread-bound frame.");
 	}
 	if (Bound == TEXT("RHIThread"))
 	{
-		return TEXT("CPU RHI-thread bound -- the thread submitting GPU commands is the bottleneck, distinct from render-thread scene setup. Usual cause: too many draw calls / state changes saturating command submission. Check 'stat rhi' and 'stat scenerendering' (draw-call count). Levers: cut draw calls via merging/instancing/HISM, enable Nanite, reduce material/state permutations. NOTE: dropping r.ScreenPercentage will NOT help an RHI-thread-bound frame.");
+		return TEXT("CPU RHI-thread bound -- the thread submitting GPU commands is the bottleneck, distinct from render-thread scene setup. Usual cause: too many draw calls / state changes saturating command submission. Check StatsToolset.GetStatCounters('STATGROUP_RHI') and ('STATGROUP_SceneRendering') for draw-call counts (Epic PerfToolset). Levers: cut draw calls via merging/instancing/HISM, enable Nanite, reduce material/state permutations. NOTE: dropping r.ScreenPercentage will NOT help an RHI-thread-bound frame.");
 	}
-	return TEXT("CPU game-thread bound. Usual cause: Tick / Blueprint / AI / animation cost. Run 'stat dumpframe -ms=0.5 -root=gamethread' on the PIE world then read the result. Levers: throttle/disable unnecessary Tick, reduce ticking actors & AI, cut expensive Blueprint tick logic. NOTE: dropping r.ScreenPercentage will NOT help a game-thread-bound frame.");
+	return TEXT("CPU game-thread bound. Usual cause: Tick / Blueprint / AI / animation cost. Drill in with StatsToolset.GetFrameTree(MinInclusiveMs=0.5, PathFilter='GameThread') (Epic PerfToolset) on the PIE world -- the worst scopes, as JSON. Levers: throttle/disable unnecessary Tick, reduce ticking actors & AI, cut expensive Blueprint tick logic. NOTE: dropping r.ScreenPercentage will NOT help a game-thread-bound frame.");
 }
 
 // ---------------------------------------------------------------------------
@@ -1264,7 +1264,7 @@ FString UBoundHoundService::ForceHitch(const FString& Thread, float Milliseconds
 // Report -- render a self-contained HTML "printout" from the verdict + capture
 // ---------------------------------------------------------------------------
 
-// Verified UE 5.8 documentation URLs, linked per fix so the report tells you where to go next.
+// Version-less Unreal Engine documentation URLs (serve the current engine version), linked per fix so the report tells you where to go next.
 namespace BoundHoundDocs
 {
 	static const TCHAR* PsoPrecache = TEXT("https://dev.epicgames.com/documentation/en-us/unreal-engine/pso-precaching-for-unreal-engine");
@@ -1507,7 +1507,7 @@ FString UBoundHoundService::Report(const FString& Title, const FString& Source, 
 			FString::Printf(TEXT("Startup / load hitch — %s ms peak frame"), *FString::FormatAsNumber((int64)MaxFrameMs)),
 			TEXT("A representative (cold-cache) run pays load, PSO and shader-compilation costs the editor's warm caches hide. This is almost always the single biggest stall a player feels."),
 			TEXT("# Ship a bundled PSO cache + keep precaching on (default):\nr.PSOPrecache.GlobalShaders 1\n# Then async-stream the opening level so the first frame isn't a hard stall."),
-			BoundHoundDocs::PsoPrecache, TEXT("PSO Precaching — UE 5.8 docs") });
+			BoundHoundDocs::PsoPrecache, TEXT("PSO Precaching — Unreal Engine docs") });
 	}
 	// The bound fix comes from the capture's verdict when there is one (issue #22), else from a fresh, settled
 	// PIE frame. A warming-up or repeated frame is noise (issue #23: a PIE start-up frame got the run labelled
@@ -1519,36 +1519,36 @@ FString UBoundHoundService::Report(const FString& Title, const FString& Source, 
 			bHasTrace
 				? FString::Printf(TEXT("This capture has no per-thread frame times, and the in-process frame isn't representative (%s), so this report doesn't say which thread bounds your game."), *InProcCaveat)
 				: FString::Printf(TEXT("The in-process frame isn't representative (%s), so this report doesn't say which thread bounds your game."), *InProcCaveat),
-			TEXT("# Best: capture a standalone run (records per-thread times):\nstart_standalone(\"name\", \"\")\n# ...play ~2 min past the load...\nstop_standalone()\nreport(...)\n# Quick: in separate calls, start_pie(), wait ~10 s, then report(...)"),
-			BoundHoundDocs::Profiling, TEXT("Performance Profiling — UE 5.8 docs") });
+			TEXT("# Best: capture a standalone run (records per-thread times):\nstart_standalone(\"name\", \"\")\n# ...play ~2 min past the load...\nstop_standalone()\nreport(...)\n# Quick: in separate calls, start PIE (EditorAppToolset.StartPIE), wait ~10 s, then report(...)"),
+			BoundHoundDocs::Profiling, TEXT("Performance Profiling — Unreal Engine docs") });
 	}
 	else if (Bound == TEXT("GameThread"))
 	{
 		Fixes.Add({ TEXT("Game-thread bound — CPU logic cost"),
 			TEXT("Tick / Blueprint / AI / animation dominate the frame. Dropping resolution or GPU cost will not help a game-thread-bound frame."),
-			TEXT("stat dumpframe -ms=0.5 -root=gamethread\n# or capture with Unreal Insights, then cut the worst scopes:\n# throttle Tick, reduce ticking actors & AI, trim Blueprint tick logic."),
-			BoundHoundDocs::StatCommands, TEXT("Stat Commands — UE 5.8 docs") });
+			TEXT("StatsToolset.GetFrameTree(MinInclusiveMs=0.5, PathFilter=\"GameThread\")   # Epic PerfToolset\n# console: stat dumpframe -ms=0.5 -root=gamethread\n# or capture with Unreal Insights, then cut the worst scopes:\n# throttle Tick, reduce ticking actors & AI, trim Blueprint tick logic."),
+			BoundHoundDocs::StatCommands, TEXT("Stat Commands — Unreal Engine docs") });
 	}
 	else if (Bound == TEXT("RenderThread"))
 	{
 		Fixes.Add({ TEXT("Render-thread bound — scene setup cost"),
 			TEXT("Too many draw calls / primitives, or many dynamic shadow-casting lights, saturate render-thread scene setup."),
 			TEXT("stat scenerendering\n# Levers: merge/instance meshes, enable Nanite, cut dynamic lights & per-light shadows."),
-			BoundHoundDocs::Profiling, TEXT("Performance Profiling — UE 5.8 docs") });
+			BoundHoundDocs::Profiling, TEXT("Performance Profiling — Unreal Engine docs") });
 	}
 	else if (Bound == TEXT("RHIThread"))
 	{
 		Fixes.Add({ TEXT("RHI-thread bound — GPU command submission"),
 			TEXT("The thread submitting GPU commands is the bottleneck, distinct from render-thread scene setup — usually too many draw calls / state changes."),
 			TEXT("stat rhi\nstat scenerendering\n# Levers: cut draw calls via merging / instancing / HISM, enable Nanite, reduce material & state permutations."),
-			BoundHoundDocs::Profiling, TEXT("Performance Profiling — UE 5.8 docs") });
+			BoundHoundDocs::Profiling, TEXT("Performance Profiling — Unreal Engine docs") });
 	}
 	else if (Bound == TEXT("GPU"))
 	{
 		Fixes.Add({ TEXT("GPU bound — render cost"),
 			TEXT("The GPU is the bottleneck. Confirm with the resolution test: r.ScreenPercentage 50 should noticeably raise FPS if truly GPU-bound."),
-			TEXT("ProfileGPU\n# Levers: Virtual Shadow Maps, Lumen GI/reflections, translucency, post-process, ScreenPercentage."),
-			BoundHoundDocs::Insights, TEXT("Unreal Insights — UE 5.8 docs") });
+			TEXT("GpuProfilerToolset.TriggerGPUProfile()   # Epic PerfToolset, per-pass tree\n# console: ProfileGPU\n# Levers: Virtual Shadow Maps, Lumen GI/reflections, translucency, post-process, ScreenPercentage."),
+			BoundHoundDocs::Insights, TEXT("Unreal Insights — Unreal Engine docs") });
 	}
 	// Issue #25: what the worst gameplay frames were caught doing. A periodic pattern leads, because it is a
 	// stall the player hits again and again.
@@ -1558,7 +1558,7 @@ FString UBoundHoundService::Report(const FString& Title, const FString& Source, 
 			FString::Printf(TEXT("%d spikes landed on a fixed interval. Something scheduled is stalling the game thread, not the content on screen.%s"),
 				PeriodicCount, PeriodicLikely.IsEmpty() ? TEXT("") : *FString::Printf(TEXT(" It %s."), *PeriodicLikely.Replace(TEXT("garbage collection: "), TEXT("")))),
 			TEXT("# Confirm in the trace: open the spike frames in Unreal Insights and look for CollectGarbage on the GameThread.\n# Then reduce UObject churn, or spread / move the cost:\ngc.IncrementalBeginDestroyEnabled 1\ngc.TimeBetweenPurgingPendingKillObjects 61.1"),
-			BoundHoundDocs::Insights, TEXT("Unreal Insights — UE 5.8 docs") });
+			BoundHoundDocs::Insights, TEXT("Unreal Insights — Unreal Engine docs") });
 	}
 	for (const TPair<FString, TPair<FString, int32>>& C : RunCauses)
 	{
@@ -1571,7 +1571,7 @@ FString UBoundHoundService::Report(const FString& Title, const FString& Source, 
 		Fixes.Add({ FString::Printf(TEXT("%s in %d of the worst gameplay frames"), *Label, C.Value.Value),
 			TEXT("Found at the moment these frames spiked: the trace's log lines and biggest game-thread scopes, and the CSV capture's events."),
 			C.Value.Key,
-			BoundHoundDocs::Insights, TEXT("Unreal Insights — UE 5.8 docs") });
+			BoundHoundDocs::Insights, TEXT("Unreal Insights — Unreal Engine docs") });
 	}
 	// Issue #8: memory. Growth through the captured run (the game alone), and pressure in this process.
 	const TSharedPtr<FJsonObject> MemRun = ObjField(Trace, TEXT("memory_over_run"));
@@ -1580,7 +1580,7 @@ FString UBoundHoundService::Report(const FString& Title, const FString& Source, 
 		Fixes.Add({ FString::Printf(TEXT("Memory grew %.0f MB during the run"), Num(MemRun, TEXT("growth_mb"))),
 			Str(MemRun, TEXT("note")),
 			TEXT("memreport -full\n# ...play on, then again, and diff the two reports\n# or launch with -llm and read the LLM CSV / 'stat llmfull'"),
-			BoundHoundDocs::Profiling, TEXT("Performance Profiling — UE 5.8 docs") });
+			BoundHoundDocs::Profiling, TEXT("Performance Profiling — Unreal Engine docs") });
 	}
 	const TSharedPtr<FJsonObject> LiveMem = ObjField(FT, TEXT("memory"));
 	if (LiveMem.IsValid() && Str(LiveMem, TEXT("pressure")) != TEXT("none") && !Str(LiveMem, TEXT("pressure")).IsEmpty())
@@ -1588,14 +1588,14 @@ FString UBoundHoundService::Report(const FString& Title, const FString& Source, 
 		Fixes.Add({ TEXT("Memory pressure in this process"),
 			Str(LiveMem, TEXT("hint")) + TEXT(" (Read from the editor process, PIE included: confirm in a standalone run.)"),
 			TEXT("stat RHI\nstat streaming\nmemreport -full"),
-			BoundHoundDocs::Profiling, TEXT("Performance Profiling — UE 5.8 docs") });
+			BoundHoundDocs::Profiling, TEXT("Performance Profiling — Unreal Engine docs") });
 	}
 	if (bHasLogs && PsoHitches > 0)
 	{
 		Fixes.Add({ FString::Printf(TEXT("%d PSO hitch%s — pipeline-state cache misses"), PsoHitches, PsoHitches == 1 ? TEXT("") : TEXT("es")),
 			TEXT("A PSO stalls the first time a shader/state combo is drawn. Gathering a bundled cache from a representative playthrough removes them."),
 			TEXT("# Enable PSO logging in a build, play a representative pass, then bundle the cache:\nr.ShaderPipelineCache.Enabled 1\nr.PSOPrecache.Components 1"),
-			BoundHoundDocs::PsoCaches, TEXT("Optimizing Rendering with PSO Caches — UE 5.8 docs") });
+			BoundHoundDocs::PsoCaches, TEXT("Optimizing Rendering with PSO Caches — Unreal Engine docs") });
 	}
 
 	// --- Compose the HTML -----------------------------------------------------------------------------
@@ -2148,38 +2148,6 @@ FString UBoundHoundService::GetStandaloneStatus()
 	R->SetStringField(TEXT("last_trace_file"), GLastTraceFilePath);
 	R->SetStringField(TEXT("last_log_file"),   GLastLogFilePath);
 	R->SetStringField(TEXT("last_csv_file"),   GLastCsvFilePath);
-	return OkJson(R);
-}
-
-FString UBoundHoundService::StartPIE()
-{
-	if (!GEditor) return ErrJson(TEXT("NO_EDITOR"), TEXT("GEditor not available."));
-	if (IsPIERunning() && !GEditor->ShouldEndPlayMap()) return ErrJson(TEXT("ALREADY_RUNNING"), TEXT("PIE is already running. Call StopPIE first."));
-	const FString Busy = PlaySessionBusyReason();
-	if (!Busy.IsEmpty()) return PlaySessionBusyError(Busy);
-
-	FRequestPlaySessionParams P;
-	P.SessionDestination = EPlaySessionDestinationType::InProcess;   // in-process, unlike StartStandalone's NewProcess
-	P.WorldType          = EPlaySessionWorldType::PlayInEditor;
-	GEditor->RequestPlaySession(P);
-
-	TSharedPtr<FJsonObject> R = MakeShared<FJsonObject>();
-	R->SetStringField(TEXT("status"), TEXT("PIE start requested"));
-	R->SetStringField(TEXT("note"),   TEXT("PIE starts on the next editor tick -- call FrameTiming on a FOLLOWING frame (pie_running flips true). Because PIE is IN-PROCESS, ForceHitch game/render stalls now land and FrameTiming reads the live game world."));
-	R->SetStringField(TEXT("caveat"), TEXT("PIE is NOT representative for real stall identification -- it reuses the editor's warm shader/PSO caches and on-demand cooked data, hiding costs a standalone/shipping build pays. For trustworthy stall numbers use StartStandalone."));
-	R->SetStringField(TEXT("hint"),   TEXT("StartTrace before your workload if you want a capture, then StopPIE and Analyse."));
-	return OkJson(R);
-}
-
-FString UBoundHoundService::StopPIE()
-{
-	if (!GEditor) return ErrJson(TEXT("NO_EDITOR"), TEXT("GEditor not available."));
-	if (!IsPIERunning()) return ErrJson(TEXT("NOT_RUNNING"), TEXT("PIE is not running."));
-	GEditor->RequestEndPlayMap();
-
-	TSharedPtr<FJsonObject> R = MakeShared<FJsonObject>();
-	R->SetStringField(TEXT("status"), TEXT("PIE end requested"));
-	R->SetStringField(TEXT("hint"),   TEXT("PIE tears down on the next tick. If you were tracing, StopTrace then Analyse."));
 	return OkJson(R);
 }
 

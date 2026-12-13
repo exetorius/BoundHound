@@ -11,7 +11,8 @@
     (WITH_AUTOMATION_TESTS), so build the editor target first (see the plugin README / project memory).
 
 .PARAMETER EnginePath
-    UE install root. Defaults to G:\Epic Games\UE_5.8.
+    UE install root. Defaults to the engine the .uproject is associated with (EngineAssociation:
+    a registered source build's GUID, or a launcher version such as 5.9).
 
 .PARAMETER Project
     Path to the .uproject to run against. Defaults to the single .uproject two levels above this
@@ -23,10 +24,10 @@
 .EXAMPLE
     ./RunTests.ps1
 .EXAMPLE
-    ./RunTests.ps1 -EnginePath "D:\UE_5.8" -Project "D:\MyGame\MyGame.uproject"
+    ./RunTests.ps1 -EnginePath "D:\UE_5.9" -Project "D:\MyGame\MyGame.uproject"
 #>
 param(
-    [string]$EnginePath = "G:\Epic Games\UE_5.8",
+    [string]$EnginePath,
     [string]$Project,
     [string]$Filter = "BoundHound"
 )
@@ -40,6 +41,21 @@ if (-not $Project) {
     if (-not $found) { throw "No .uproject found under '$projectRoot'. Pass -Project explicitly." }
     if ($found.Count -gt 1) { throw "Multiple .uproject files under '$projectRoot'. Pass -Project explicitly." }
     $Project = $found.FullName
+}
+
+# Resolve the engine from the project's EngineAssociation when -EnginePath is not given.
+if (-not $EnginePath) {
+    $assoc = (Get-Content $Project -Raw | ConvertFrom-Json).EngineAssociation
+    $builds = Get-ItemProperty "HKCU:\Software\Epic Games\Unreal Engine\Builds" -ErrorAction SilentlyContinue
+    if ($assoc -and $builds -and $builds.PSObject.Properties[$assoc]) { $EnginePath = $builds.$assoc }
+    if (-not $EnginePath -and $assoc) {
+        $dat = Join-Path $env:ProgramData "Epic\UnrealEngineLauncher\LauncherInstalled.dat"
+        if (Test-Path $dat) {
+            $hit = (Get-Content $dat -Raw | ConvertFrom-Json).InstallationList | Where-Object { $_.AppName -eq "UE_$assoc" } | Select-Object -First 1
+            if ($hit) { $EnginePath = $hit.InstallLocation }
+        }
+    }
+    if (-not $EnginePath) { throw "Could not resolve the engine for EngineAssociation '$assoc'. Pass -EnginePath." }
 }
 
 $editorCmd = Join-Path $EnginePath "Engine\Binaries\Win64\UnrealEditor-Cmd.exe"

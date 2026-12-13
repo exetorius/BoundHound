@@ -16,9 +16,9 @@ from Python with no C++ required. Run everything here from the editor's Python c
 | `analyse(source="both", file="")` | Read back trace and/or log → frame stats, **worst frames explained** (top scopes, log lines, causes), periodic spikes, hitches, notable log lines. For a `start_standalone()` run it also returns the **per-thread split and a CPU-vs-GPU verdict** for the whole run (see [Verdict from a standalone run](#verdict-from-a-standalone-run) and [Why a frame spiked](#why-a-frame-spiked)). `file` can be a trace or a `.log`; a run's trace, log and CSV are paired by name. |
 | `start_standalone(name, channels, res_x=0, res_y=0, fullscreen=False)` | Launch the game as a separate standalone process with a trace attached. `res_x`/`res_y` fix the resolution (one side alone follows at 16:9; `0` keeps the editor's Play settings) and `fullscreen` switches window mode, so runs are comparable; the result echoes `resolution` and `window_mode`. Writes its trace to `Saved/Profiling/<name>_<YYYYMMDD_HHMMSS>.utrace`, its own log to `Saved/Logs/<name>_<YYYYMMDD_HHMMSS>.log` (`-abslog`), and a CSV-profiler capture with per-frame thread times to `Saved/Profiling/CSV/<name>_<YYYYMMDD_HHMMSS>.csv`, so `analyse` reads this run's files, not the editor's. Spaces and commas in `name` become `_`. The `trace_file` it returns is the file that gets written; `get_standalone_status()` and `stop_standalone()` report the same path. |
 | `stop_standalone()` / `get_standalone_status()` | Control / inspect the standalone capture. `stop_standalone()` also returns `trace_file_exists` and `file_size_mb`, or a `trace_warning` if nothing was written. |
-| `start_pie()` / `stop_pie()` | Start/stop **in-process** Play-In-Editor (opens a PIE window in the editor process). Makes `frame_timing`/`force_hitch` read a live game world. See [PIE vs Standalone](#-pie-vs-standalone). |
+| *(PIE)* | `start_pie()` / `stop_pie()` were removed in v2.0.0: start/stop PIE with Epic's `EditorToolset.EditorAppToolset` `StartPIE` / `StopPIE` (in-process, waits for warmup; BoundHound enables EditorToolset) or the editor's Play button. See [PIE vs Standalone](#-pie-vs-standalone). |
 
-> **One play session at a time.** `start_pie()` and `start_standalone()` refuse to start while another
+> **One play session at a time.** `start_standalone()` refuses to start while another
 > play session is running, queued, or **still ending**, and return `error_code: "PLAY_SESSION_ACTIVE"`.
 > Stopping PIE only *requests* the end; the teardown happens on the next engine tick. So stop the
 > session, end your Python call / MCP request so the engine can tick, and start the next session in a
@@ -141,7 +141,7 @@ Notes:
 - **`gpu` is the exception** — its cost is scene-dependent and persists across frames, so it can't be
   measured synchronously but *does* read back cleanly: for `gpu` alone, call `frame_timing` on a
   following frame and confirm `bound: "GPU"`.
-- A live game world makes the reading representative — `start_pie()` or a standalone — but the CPU
+- A live game world makes the reading representative — PIE (`EditorAppToolset.StartPIE`) or a standalone — but the CPU
   self-measurement holds even on the bare editor viewport (the stall is induced and timed directly).
 - `frames > 1` sustains the hitch across N applications (simulate **jitter**); CPU total is capped at
   ~10 s of synchronous stall so a typo can't lock the editor (response reports `frames_requested` if capped).
@@ -154,7 +154,7 @@ Notes:
 `frame_timing` and `force_hitch` need a **live game world** — the bare editor viewport isn't one. Two
 ways to get one, and they are **not** equivalent:
 
-| | `start_pie()` | `start_standalone()` |
+| | PIE (`EditorAppToolset.StartPIE`) | `start_standalone()` |
 |---|---|---|
 | Process | In the editor process (a PIE window) | Separate game process |
 | Reads via `frame_timing`/`force_hitch` | ✅ in-process, immediate | ❌ (separate process — use the trace + `analyse`) |
@@ -165,7 +165,7 @@ ways to get one, and they are **not** equivalent:
 
 **Rule of thumb: identify stalls in Standalone, not PIE.** PIE shares the editor's already-warm
 shader/PSO caches and on-demand cooked data, so it under-reports exactly the hitches you're hunting.
-`start_pie()` exists for fast in-process sanity checks (and so `force_hitch` has a world to stall);
+PIE is for fast in-process sanity checks (and so `force_hitch` has a world to stall);
 when the numbers have to be trusted, capture a `start_standalone()` trace and `analyse()` it.
 
 ### Verdict from a standalone run
@@ -389,7 +389,7 @@ What it contains:
   numbers are live, the "where to improve" column is a fixed teaching layer.
 - **Thread breakdown**, **worst frames**, and **PSO-hitch count** from the capture.
 - A data-driven **"fix in this order"** list — each fix carries the concrete `stat`/console commands and
-  a link to the matching UE 5.8 docs.
+  a link to the matching Unreal Engine docs.
 
 `source` is `"trace"` / `"logs"` / `"both"` (default), same as `analyse`; `file` overrides which
 capture to summarise (empty = the last trace started/stopped). With no capture available it still writes
@@ -416,25 +416,36 @@ bottleneck thread's ms next to the target budget so the gap is explicit.
 that makes your Tick, AI, or animation logic cheaper.** When `bound == GameThread`, the fix lives in
 code and Blueprints:
 
-| Symptom (`stat dumpframe -root=gamethread`) | Typical fix |
+| Symptom (`StatsToolset.GetFrameTree` / `stat dumpframe -root=gamethread`) | Typical fix |
 |---|---|
 | Many ticking actors / high `FTickFunctionTask` | Throttle `PrimaryActorTick.TickInterval`, disable tick when idle/far, event-drive |
 | High `AnimGameThreadTime` | Enable URO, `VisibilityBasedAnimTickOption = OnlyTickPoseWhenRendered` |
 | Expensive Blueprint `ReceiveTick` | Move per-frame logic to timers/events, cache, early-out |
 
 ### Decision tree
+
+The drill-down tools are Epic's UE 5.9 **PerfToolset** (enabled with BoundHound), callable from an agent
+or Python while PIE runs. The console command each replaces is in brackets.
+
 | `bound` | Where to look next |
 |---|---|
-| **GameThread** | Tick / Blueprint / AI / animation. `stat dumpframe -ms=0.5 -root=gamethread`. Fix is code/Blueprint, not CVars. |
-| **RenderThread** | Draw calls & primitives, dynamic shadow-casting lights. `stat scenerendering`. Instance/merge meshes, Nanite, cut dynamic lights. |
-| **RHIThread** | GPU-command submission (distinct from render-thread scene setup). Usually too many draw calls / state changes. `stat rhi`, draw-call count in `stat scenerendering`. Cut draw calls via merging/instancing/HISM, Nanite. *Only ranked when RHI-threading is on; otherwise its cost folds into RenderThread.* |
-| **GPU** | *Now* run `ProfileGPU`. Shadows (VSM), Lumen, translucency, resolution. |
+| **GameThread** | Tick / Blueprint / AI / animation. `StatsToolset.GetFrameTree(MinInclusiveMs=0.5, PathFilter="GameThread")` (`stat dumpframe -ms=0.5 -root=gamethread`). Fix is code/Blueprint, not CVars. |
+| **RenderThread** | Draw calls & primitives, dynamic shadow-casting lights. `StatsToolset.GetStatCounters("STATGROUP_SceneRendering")` (`stat scenerendering`). Instance/merge meshes, Nanite, cut dynamic lights. |
+| **RHIThread** | GPU-command submission (distinct from render-thread scene setup). Usually too many draw calls / state changes. `StatsToolset.GetStatCounters("STATGROUP_RHI")` + `STATGROUP_SceneRendering` (`stat rhi`, `stat scenerendering`). Cut draw calls via merging/instancing/HISM, Nanite. *Only ranked when RHI-threading is on; otherwise its cost folds into RenderThread.* |
+| **GPU** | *Now* profile the GPU: `GpuProfilerToolset.TriggerGPUProfile()` (`ProfileGPU`). Shadows (VSM), Lumen, translucency, resolution. |
+
+For timer-level analysis of a whole capture (call trees, the frames around a hitch, memory growth, asset
+loads), open the same `.utrace` in Epic's **UnrealInsightsMCP** server (`trace_open`, then
+`trace_hitch_analysis`, `trace_timing_calltree`, `trace_frame_details`, `trace_gpu_frame_summary`).
+It does not detect frame caps: when `analyse()` reports `frame_cap.capped`, its FPS and hitch counts
+measure the cap, not the game.
 
 ## ⚠️ Gotchas
 
-- **`ProfileGPU` tells you WHERE GPU time goes, not WHETHER you are GPU-bound.** Run `frame_timing()`
-  first; only reach for `ProfileGPU` once `bound == GPU`.
-- **Never run `ProfileGPU` / `stat dumpframe` *during* a trace you intend to average** — each stalls
+- **`TriggerGPUProfile` / `ProfileGPU` tell you WHERE GPU time goes, not WHETHER you are GPU-bound.** Run
+  `frame_timing()` first; only reach for them once `bound == GPU`. Same for `StatsToolset.GetFrameTimings`:
+  raw numbers, no verdict.
+- **Never run `TriggerGPUProfile` / `GetFrameTree` (or `ProfileGPU` / `stat dumpframe`) *during* a trace you intend to average** — each stalls
   the GPU for a readback and poisons the frame-time stats.
 - **`analyse()` reports frame-time aggregates** (avg/p95/worst frames, hitches, notable log lines).
   The per-thread split and verdict are only there for `start_standalone()` runs (they come from the
