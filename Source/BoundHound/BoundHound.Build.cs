@@ -1,4 +1,4 @@
-﻿// Copyright (c) 2026 exetorius. Released under the MIT License.
+// Copyright (c) 2026 exetorius. Released under the MIT License.
 
 using UnrealBuildTool;
 
@@ -27,7 +27,7 @@ public class BoundHound : ModuleRules
 				"RenderCore",          // GGameThreadTime / GRenderThreadTime / GRHIThreadTime
 				"RHI",                 // RHIGetGPUFrameCycles
 				"TraceServices",       // ITraceServicesModule / IAnalysisService (Analyse)
-				"ToolsetRegistry",     // UE 5.8 native AI toolset registry (UToolsetDefinition base + registration)
+				"ToolsetRegistry",     // UE 5.9 native AI toolset registry (UToolsetDefinition base + registration)
 			}
 		);
 	}

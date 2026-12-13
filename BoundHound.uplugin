@@ -1,9 +1,9 @@
 {
 	"FileVersion": 3,
-	"Version": 4,
-	"VersionName": "1.2.0",
+	"Version": 5,
+	"VersionName": "2.0.0",
 	"FriendlyName": "BoundHound",
-	"Description": "Frame-rate triage for Unreal Engine. Answers 'am I CPU- or GPU-bound?' first, then drives Unreal Insights trace capture and trace+log analysis — all callable from Python or the engine's AI toolset. UE 5.8 ships no native perf/tracing tools; BoundHound fills that gap.",
+	"Description": "Frame-rate triage for Unreal Engine 5.9. Answers 'am I CPU- or GPU-bound?' first (a ranked, confidence-rated verdict with a budget gate), then captures standalone runs and explains their worst frames, compares runs against baselines and writes a shareable report. Routes drill-down to Epic's PerfToolset and UnrealInsightsMCP. UE 5.8: use the ue5.8 branch.",
 	"Category": "Profiling",
 	"CreatedBy": "exetorius",
 	"CreatedByURL": "https://github.com/exetorius/BoundHound",
@@ -23,6 +23,14 @@
 	"Plugins": [
 		{
 			"Name": "ToolsetRegistry",
+			"Enabled": true
+		},
+		{
+			"Name": "PerfToolset",
+			"Enabled": true
+		},
+		{
+			"Name": "EditorToolset",
 			"Enabled": true
 		}
 	]

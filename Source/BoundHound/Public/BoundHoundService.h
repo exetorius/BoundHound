@@ -10,14 +10,16 @@
  * Performance & tracing service -- frame-timing triage, Unreal Insights trace capture, trace+log
  * analysis, and trace-attached standalone play.
  *
- * Standalone extraction of VibeUE's UPerformanceService. Unreal 5.8's native toolsets have NO
- * performance or tracing tools, so this is net-new capability: it answers "are we CPU- or GPU-bound?"
- * and drives Insights captures the engine's EditorAppToolset (which can start PIE/Simulate) cannot
- * measure.
+ * Built for UE 5.9 (UE 5.8 users: the `ue5.8` branch). UE 5.9 ships raw perf data tools -- PerfToolset
+ * (stat-unit numbers, the stat frame tree, stat counters, per-pass GPU profile) and the UnrealInsightsMCP
+ * trace server -- but no answer to "which thread is the frame bound by?". BoundHound is that judgement
+ * layer: the bound verdict + budget gate, frame-cap aware run verdicts, explained hitches, identity-checked
+ * baselines, standalone capture and a shareable report. For drill-down below the verdict it routes the
+ * agent to Epic's tools rather than duplicating them.
  *
- * Recommended flow: FrameTiming() FIRST (CPU vs GPU bound verdict) -> StartTrace -> reproduce the
- * workload -> StopTrace -> Analyse. For a representative reading, profile under PIE or a standalone
- * session, not the bare editor viewport. Methods return a JSON string.
+ * Recommended flow: FrameTiming() FIRST (CPU vs GPU bound verdict) -> StartStandalone -> reproduce the
+ * workload -> StopStandalone -> Analyse. For a quick in-editor reading start PIE with Epic's
+ * EditorAppToolset.StartPIE, not the bare editor viewport. Methods return a JSON string.
  */
 UCLASS(BlueprintType)
 class BOUNDHOUND_API UBoundHoundService : public UToolsetDefinition
@@ -38,7 +40,7 @@ public:
 	 * against the per-frame budget and a pass/fail gate, so the same call that triages can also guard.
 	 * @param TargetFPS Frame-rate budget to gate against (e.g. 60, 120). Defaults to 60.
 	 */
-	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "BoundHound|Performance")
+	UFUNCTION(BlueprintCallable, meta = (AICallable, AIAccessMode = "Read"), Category = "BoundHound|Performance")
 	static FString FrameTiming(float TargetFPS = 60.0f);
 
 	/**
@@ -63,7 +65,7 @@ public:
 	 * @param Frames       Consecutive frames to sustain the hitch. Clamped to [1, 600]; CPU frames further
 	 *                     capped so total synchronous stall stays under ~10 s. Use >1 to simulate jitter.
 	 */
-	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "BoundHound|Performance")
+	UFUNCTION(BlueprintCallable, meta = (AICallable, AIAccessMode = "Execute"), Category = "BoundHound|Performance")
 	static FString ForceHitch(const FString& Thread = TEXT("game"), float Milliseconds = 250.0f, int32 Frames = 1);
 
 	/**
@@ -78,7 +80,7 @@ public:
 	 * @param Source "trace", "logs", or "both" (default) -- which capture to summarise, same as Analyse.
 	 * @param File   Optional trace/log override; empty uses the last trace started/stopped.
 	 */
-	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "BoundHound|Performance")
+	UFUNCTION(BlueprintCallable, meta = (AICallable, AIAccessMode = "Write"), Category = "BoundHound|Performance")
 	static FString Report(const FString& Title = TEXT("BoundHound Performance Report"),
 	                      const FString& Source = TEXT("both"), const FString& File = TEXT(""));
 
@@ -87,27 +89,27 @@ public:
 	 * @param Name Trace file name (without extension).
 	 * @param Channels Comma-separated trace channels; empty uses the default set (frame,cpu,gpu,log,...).
 	 */
-	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "BoundHound|Performance")
+	UFUNCTION(BlueprintCallable, meta = (AICallable, AIAccessMode = "Execute"), Category = "BoundHound|Performance")
 	static FString StartTrace(const FString& Name = TEXT("mcp_capture"), const FString& Channels = TEXT(""));
 
 	/** Stop the active trace. Returns the trace file path and size. */
-	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "BoundHound|Performance")
+	UFUNCTION(BlueprintCallable, meta = (AICallable, AIAccessMode = "Execute"), Category = "BoundHound|Performance")
 	static FString StopTrace();
 
 	/** Report whether a trace is active and which channels are enabled. */
-	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "BoundHound|Performance")
+	UFUNCTION(BlueprintCallable, meta = (AICallable, AIAccessMode = "Read"), Category = "BoundHound|Performance")
 	static FString GetTraceStatus();
 
 	/** Drop a named bookmark in the active trace. */
-	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "BoundHound|Performance")
+	UFUNCTION(BlueprintCallable, meta = (AICallable, AIAccessMode = "Execute"), Category = "BoundHound|Performance")
 	static FString Bookmark(const FString& Name);
 
 	/** Begin a named region in the active trace. */
-	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "BoundHound|Performance")
+	UFUNCTION(BlueprintCallable, meta = (AICallable, AIAccessMode = "Execute"), Category = "BoundHound|Performance")
 	static FString RegionStart(const FString& Name);
 
 	/** End a named region in the active trace. */
-	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "BoundHound|Performance")
+	UFUNCTION(BlueprintCallable, meta = (AICallable, AIAccessMode = "Execute"), Category = "BoundHound|Performance")
 	static FString RegionEnd(const FString& Name);
 
 	/**
@@ -116,7 +118,7 @@ public:
 	 * @param Source "trace", "logs", or "both" (default).
 	 * @param File Optional override path; empty uses the last trace started/stopped.
 	 */
-	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "BoundHound|Performance")
+	UFUNCTION(BlueprintCallable, meta = (AICallable, AIAccessMode = "Read"), Category = "BoundHound|Performance")
 	static FString Analyse(const FString& Source = TEXT("both"), const FString& File = TEXT(""));
 
 	/**
@@ -129,36 +131,17 @@ public:
 	 * @param ResY Window/screen height; 0 derives it from ResX at 16:9 (or keeps the editor's if both are 0).
 	 * @param bFullscreen true launches fullscreen (r.FullScreenMode decides exclusive vs windowed-fullscreen).
 	 */
-	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "BoundHound|Performance")
+	UFUNCTION(BlueprintCallable, meta = (AICallable, AIAccessMode = "Execute"), Category = "BoundHound|Performance")
 	static FString StartStandalone(const FString& Name = TEXT("standalone_capture"), const FString& Channels = TEXT(""),
 		int32 ResX = 0, int32 ResY = 0, bool bFullscreen = false);
 
 	/** Stop the standalone process and finalise its trace/log. */
-	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "BoundHound|Performance")
+	UFUNCTION(BlueprintCallable, meta = (AICallable, AIAccessMode = "Execute"), Category = "BoundHound|Performance")
 	static FString StopStandalone();
 
 	/** Report whether a standalone session is running and which trace/log it is writing. */
-	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "BoundHound|Performance")
+	UFUNCTION(BlueprintCallable, meta = (AICallable, AIAccessMode = "Read"), Category = "BoundHound|Performance")
 	static FString GetStandaloneStatus();
-
-	/**
-	 * Start Play-In-Editor IN-PROCESS (inside the editor's own process) so FrameTiming and ForceHitch
-	 * read the live PIE game world. This is what makes the in-process CPU-hitch validation land:
-	 * ForceHitch's game/render stalls only take effect when a game world is actually ticking.
-	 *
-	 * PREFER StartStandalone for real stall identification. PIE is NOT representative -- it shares the
-	 * editor's already-warm shader/PSO caches and on-demand cooked data, so it hides costs a standalone
-	 * or shipping build actually pays. Use PIE for quick in-process checks and for validating the
-	 * verdict/hitch logic against a live world; use Standalone when the numbers have to be trusted.
-	 *
-	 * PIE starts on the next editor tick, so read FrameTiming on a FOLLOWING frame (pie_running flips true).
-	 */
-	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "BoundHound|Performance")
-	static FString StartPIE();
-
-	/** Stop the in-process Play-In-Editor session started with StartPIE. Tears down on the next tick. */
-	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "BoundHound|Performance")
-	static FString StopPIE();
 
 	/**
 	 * Save a run as a named baseline (<Project>/Saved/BoundHound/baselines/<Name>.json): its numbers (frame
@@ -171,7 +154,7 @@ public:
 	 *                 "live": the current FrameTiming frame (one frame, noisy).
 	 * @param File     For "capture": the trace or log to use; empty = the last trace.
 	 */
-	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "BoundHound|Performance")
+	UFUNCTION(BlueprintCallable, meta = (AICallable, AIAccessMode = "Write"), Category = "BoundHound|Performance")
 	static FString SaveBaseline(const FString& Name = TEXT("default"), const FString& Scenario = TEXT(""),
 	                            const FString& Source = TEXT("capture"), const FString& File = TEXT(""));
 
@@ -185,7 +168,7 @@ public:
 	 * @param File   For "capture": the trace or log of the run to compare; empty = the last trace.
 	 * @param bForce Compare even across a hard mismatch (the deltas then compare different setups).
 	 */
-	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "BoundHound|Performance")
+	UFUNCTION(BlueprintCallable, meta = (AICallable, AIAccessMode = "Read"), Category = "BoundHound|Performance")
 	static FString CompareBaseline(const FString& Name = TEXT("default"), const FString& Source = TEXT("capture"),
 	                               const FString& File = TEXT(""), bool bForce = false);
 
@@ -195,10 +178,10 @@ public:
 	 * verdict ("none" / "warn" / "critical") with an issue + lever for each problem found. Reads the editor
 	 * process (PIE included); for the game alone use a standalone capture (analyse() memory_over_run).
 	 */
-	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "BoundHound|Performance")
+	UFUNCTION(BlueprintCallable, meta = (AICallable, AIAccessMode = "Read"), Category = "BoundHound|Performance")
 	static FString MemStats();
 
 	/** List the saved baselines: name, kind, scenario, created, verdict. */
-	UFUNCTION(BlueprintCallable, meta = (AICallable), Category = "BoundHound|Performance")
+	UFUNCTION(BlueprintCallable, meta = (AICallable, AIAccessMode = "Read"), Category = "BoundHound|Performance")
 	static FString ListBaselines();
 };
