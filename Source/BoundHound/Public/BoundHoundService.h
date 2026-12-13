@@ -130,10 +130,13 @@ public:
 	 * @param ResX Window/screen width; 0 keeps the editor's Play settings. Fix it to compare runs.
 	 * @param ResY Window/screen height; 0 derives it from ResX at 16:9 (or keeps the editor's if both are 0).
 	 * @param bFullscreen true launches fullscreen (r.FullScreenMode decides exclusive vs windowed-fullscreen).
+	 * @param ExtraArgs Extra launch switches on the same launch path, for an A/B: "-dpcvars=r.Foo=0,r.Bar=1".
+	 *                  Switches BoundHound sets itself (-tracefile, -abslog, -ExecCmds, -ResX...) are refused.
+	 * Returns instance_id: the run's -InstanceId, so UnrealInsightsMCP's trace_targets can find it live.
 	 */
 	UFUNCTION(BlueprintCallable, meta = (AICallable, AIAccessMode = "Execute"), Category = "BoundHound|Performance")
 	static FString StartStandalone(const FString& Name = TEXT("standalone_capture"), const FString& Channels = TEXT(""),
-		int32 ResX = 0, int32 ResY = 0, bool bFullscreen = false);
+		int32 ResX = 0, int32 ResY = 0, bool bFullscreen = false, const FString& ExtraArgs = TEXT(""));
 
 	/** Stop the standalone process and finalise its trace/log. */
 	UFUNCTION(BlueprintCallable, meta = (AICallable, AIAccessMode = "Execute"), Category = "BoundHound|Performance")

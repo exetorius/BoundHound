@@ -69,7 +69,7 @@ namespace BoundHoundBaseline
 	{
 		return { TEXT("kind"), TEXT("project"), TEXT("engineversion"), TEXT("platform"), TEXT("config"),
 		         TEXT("rhiname"), TEXT("gpu"), TEXT("cpu"), TEXT("deviceprofile"), TEXT("resolution"),
-		         TEXT("map"), TEXT("frame_cap"), TEXT("scenario") };
+		         TEXT("map"), TEXT("frame_cap"), TEXT("scalability"), TEXT("launch_cvars"), TEXT("scenario") };
 	}
 
 	// How big a change must be to call it a change rather than run-to-run noise. A capture's medians over
@@ -97,6 +97,8 @@ namespace BoundHoundBaseline
 	};
 
 	inline FString FormatMs(double V) { return FString::Printf(TEXT("%.2f"), V); }
+
+	inline FString ScalabilityDiff(const FString& A, const FString& B); // below, with the log parsing
 
 	inline FComparison Compare(const FSnapshot& Base, const FSnapshot& Cur, bool bForce)
 	{
@@ -149,6 +151,10 @@ namespace BoundHoundBaseline
 		{
 			if (M.Field == TEXT("frame_cap"))
 				C.Warnings.Add(TEXT("The frame cap differs: frame-time deltas (average / p95) reflect the cap, compare the thread medians instead."));
+			else if (M.Field == TEXT("scalability"))
+				C.Warnings.Add(FString::Printf(TEXT("Scalability differs (%s): the runs rendered at different quality, which moves the GPU numbers on its own. A hand-launched game reads whatever PIEGameUserSettings last held: launch both runs with StartStandalone."), *ScalabilityDiff(M.Baseline, M.Current)));
+			else if (M.Field == TEXT("launch_cvars"))
+				C.Warnings.Add(FString::Printf(TEXT("Launch cvars differ (%s vs %s): if this is a cvar A/B, that's the change under test."), *M.Baseline, *M.Current));
 			else if (M.Field == TEXT("scenario"))
 				C.Warnings.Add(TEXT("The scenario labels differ: these runs may not have done the same work."));
 			else if (M.bHard)
@@ -204,6 +210,85 @@ namespace BoundHoundBaseline
 		return Cmd.Mid(Start, Ext - Start);
 	}
 
+	// Issue #33: the scalability a run rendered at, from its log:
+	// "LogConfig: Applying CVar settings from Section [ShadowQuality@3] File [Scalability]" -> ("Shadow", "3").
+	// The editor writes PIEGameUserSettings just before its own launch, so a hand-launched run can render at
+	// a quite different quality than the run it's compared with: this makes that visible.
+	inline bool ParseScalabilityLine(const FString& Line, FString& OutGroup, FString& OutLevel)
+	{
+		static const TCHAR* Marker = TEXT("Applying CVar settings from Section [");
+		const int32 At = Line.Find(Marker);
+		if (At == INDEX_NONE) return false;
+		const int32 Start = At + FCString::Strlen(Marker);
+		const int32 Close = Line.Find(TEXT("]"), ESearchCase::CaseSensitive, ESearchDir::FromStart, Start);
+		if (Close == INDEX_NONE || !Line.Mid(Close).Contains(TEXT("Scalability"))) return false;
+		if (!Line.Mid(Start, Close - Start).Split(TEXT("@"), &OutGroup, &OutLevel)) return false;
+		OutGroup.RemoveFromEnd(TEXT("Quality"));
+		OutGroup.TrimStartAndEndInline();
+		OutLevel.TrimStartAndEndInline();
+		return !OutGroup.IsEmpty() && !OutLevel.IsEmpty();
+	}
+
+	// Group -> level (last applied wins) as one comparable string: "AntiAliasing=3 Effects=3 Shadow=1".
+	inline FString ScalabilitySummary(const TMap<FString, FString>& Levels)
+	{
+		TArray<FString> Keys;
+		Levels.GetKeys(Keys);
+		Keys.Sort();
+		TArray<FString> Parts;
+		for (const FString& K : Keys) Parts.Add(K + TEXT("=") + Levels[K]);
+		return FString::Join(Parts, TEXT(" "));
+	}
+
+	// The groups whose level differs between two summaries: "Shadow 3 -> 1, GlobalIllumination 3 -> 2".
+	inline FString ScalabilityDiff(const FString& A, const FString& B)
+	{
+		auto ToMap = [](const FString& S)
+		{
+			TMap<FString, FString> M;
+			TArray<FString> Parts;
+			S.ParseIntoArrayWS(Parts);
+			for (const FString& P : Parts) { FString K, V; if (P.Split(TEXT("="), &K, &V)) M.Add(K, V); }
+			return M;
+		};
+		const TMap<FString, FString> MA = ToMap(A), MB = ToMap(B);
+		TArray<FString> Keys;
+		MA.GetKeys(Keys);
+		for (const TPair<FString, FString>& KV : MB) Keys.AddUnique(KV.Key);
+		Keys.Sort();
+		TArray<FString> Diffs;
+		for (const FString& K : Keys)
+		{
+			const FString VA = MA.FindRef(K), VB = MB.FindRef(K);
+			if (VA != VB) Diffs.Add(FString::Printf(TEXT("%s %s -> %s"), *K, VA.IsEmpty() ? TEXT("?") : *VA, VB.IsEmpty() ? TEXT("?") : *VB));
+		}
+		return FString::Join(Diffs, TEXT(", "));
+	}
+
+	// Issue #33: the cvars a run was launched with (-dpcvars=a=1,b=2), or "none". This is what a cvar A/B
+	// changes, so a compare names it instead of leaving it to the caller's memory.
+	inline FString LaunchCvarsFromCommandLine(const FString& Cmd)
+	{
+		static const TCHAR* Key = TEXT("-dpcvars=");
+		const int32 At = Cmd.Find(Key, ESearchCase::IgnoreCase);
+		if (At == INDEX_NONE) return TEXT("none");
+		int32 I = At + FCString::Strlen(Key);
+		FString Value;
+		if (I < Cmd.Len() && Cmd[I] == TEXT('"'))
+		{
+			const int32 End = Cmd.Find(TEXT("\""), ESearchCase::CaseSensitive, ESearchDir::FromStart, I + 1);
+			Value = Cmd.Mid(I + 1, End == INDEX_NONE ? MAX_int32 : End - I - 1);
+		}
+		else
+		{
+			int32 End = I;
+			while (End < Cmd.Len() && !FChar::IsWhitespace(Cmd[End]) && Cmd[End] != TEXT('"')) ++End;
+			Value = Cmd.Mid(I, End - I);
+		}
+		Value.TrimStartAndEndInline();
+		return Value.IsEmpty() ? FString(TEXT("none")) : Value;
+	}
+
 	// Turn a log's metadata (key -> value, last value wins) into snapshot identity fields.
 	inline TMap<FString, FString> IdentityFromMetadata(const TMap<FString, FString>& Meta)
 	{
@@ -221,6 +306,7 @@ namespace BoundHoundBaseline
 			const FString Project = ProjectFromCommandLine(*Cmd);
 			if (!Map.IsEmpty()) Id.Add(TEXT("map"), Map);
 			if (!Project.IsEmpty()) Id.Add(TEXT("project"), Project);
+			Id.Add(TEXT("launch_cvars"), LaunchCvarsFromCommandLine(*Cmd));
 		}
 		return Id;
 	}

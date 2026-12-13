@@ -410,6 +410,40 @@ namespace BoundHoundVerdict
 		return OutResX > 0 || OutResY > 0 || !OutMode.IsEmpty();
 	}
 
+	// Issue #33: extra launch switches for a standalone run (a cvar A/B: "-dpcvars=r.Foo=0"). They go through
+	// the same launch path as the control run, so both read the same PIEGameUserSettings. Switches BoundHound
+	// already sets are refused: a second -tracefile / -abslog / -ExecCmds would silently lose the capture,
+	// and a second -ResX would lose to whichever came first. Returns the cleaned args (leading space) or
+	// sets OutError.
+	inline FString CleanExtraLaunchArgs(const FString& In, FString& OutError)
+	{
+		OutError.Reset();
+		FString Args = In.Replace(TEXT("\r"), TEXT(" ")).Replace(TEXT("\n"), TEXT(" ")).TrimStartAndEnd();
+		if (Args.IsEmpty()) return FString();
+		struct FOwned { const TCHAR* Switch; const TCHAR* Use; };
+		static const FOwned Owned[] = {
+			{ TEXT("-tracefile"), TEXT("BoundHound names the trace file itself") },
+			{ TEXT("-tracehost"), TEXT("BoundHound writes the trace to a file") },
+			{ TEXT("-trace="),    TEXT("use the Channels parameter") },
+			{ TEXT("-abslog"),    TEXT("BoundHound names the log file itself") },
+			{ TEXT("-ExecCmds"),  TEXT("BoundHound's own -ExecCmds starts the CSV capture; set cvars with -dpcvars=a=1,b=2") },
+			{ TEXT("-ResX"),      TEXT("use the ResX / ResY parameters") },
+			{ TEXT("-ResY"),      TEXT("use the ResX / ResY parameters") },
+			{ TEXT("-windowed"),  TEXT("use the bFullscreen parameter") },
+			{ TEXT("-fullscreen"),TEXT("use the bFullscreen parameter") },
+			{ TEXT("-InstanceId"),TEXT("BoundHound sets it and returns it as instance_id") },
+		};
+		for (const FOwned& O : Owned)
+		{
+			if (Args.Contains(O.Switch, ESearchCase::IgnoreCase))
+			{
+				OutError = FString::Printf(TEXT("ExtraArgs can't contain %s: %s."), O.Switch, O.Use);
+				return FString();
+			}
+		}
+		return TEXT(" ") + Args;
+	}
+
 	// Issue #28: starting a play session while another is running, queued or still ending queues a
 	// RequestPlaySession on top of the teardown and crashes the editor (TOptional IsSet assert). Returns
 	// why the editor is busy, or empty when it's safe to start a new session. Pure so it's testable.

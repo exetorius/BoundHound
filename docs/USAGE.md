@@ -14,7 +14,7 @@ from Python with no C++ required. Run everything here from the editor's Python c
 | `bookmark(name)` | Drop a point-in-time bookmark in the active trace. |
 | `region_start(name)` / `region_end(name)` | Begin / end a named region span in the active trace. |
 | `analyse(source="both", file="")` | Read back trace and/or log → frame stats, **worst frames explained** (top scopes, log lines, causes), periodic spikes, hitches, notable log lines. For a `start_standalone()` run it also returns the **per-thread split and a CPU-vs-GPU verdict** for the whole run (see [Verdict from a standalone run](#verdict-from-a-standalone-run) and [Why a frame spiked](#why-a-frame-spiked)). `file` can be a trace or a `.log`; a run's trace, log and CSV are paired by name. |
-| `start_standalone(name, channels, res_x=0, res_y=0, fullscreen=False)` | Launch the game as a separate standalone process with a trace attached. `res_x`/`res_y` fix the resolution (one side alone follows at 16:9; `0` keeps the editor's Play settings) and `fullscreen` switches window mode, so runs are comparable; the result echoes `resolution` and `window_mode`. Writes its trace to `Saved/Profiling/<name>_<YYYYMMDD_HHMMSS>.utrace`, its own log to `Saved/Logs/<name>_<YYYYMMDD_HHMMSS>.log` (`-abslog`), and a CSV-profiler capture with per-frame thread times to `Saved/Profiling/CSV/<name>_<YYYYMMDD_HHMMSS>.csv`, so `analyse` reads this run's files, not the editor's. Spaces and commas in `name` become `_`. The `trace_file` it returns is the file that gets written; `get_standalone_status()` and `stop_standalone()` report the same path. |
+| `start_standalone(name, channels, res_x=0, res_y=0, fullscreen=False, extra_args="")` | Launch the game as a separate standalone process with a trace attached. `res_x`/`res_y` fix the resolution (one side alone follows at 16:9; `0` keeps the editor's Play settings) and `fullscreen` switches window mode, so runs are comparable; the result echoes `resolution` and `window_mode`. Writes its trace to `Saved/Profiling/<name>_<YYYYMMDD_HHMMSS>.utrace`, its own log to `Saved/Logs/<name>_<YYYYMMDD_HHMMSS>.log` (`-abslog`), and a CSV-profiler capture with per-frame thread times to `Saved/Profiling/CSV/<name>_<YYYYMMDD_HHMMSS>.csv`, so `analyse` reads this run's files, not the editor's. Spaces and commas in `name` become `_`. The `trace_file` it returns is the file that gets written; `get_standalone_status()` and `stop_standalone()` report the same path. `extra_args` appends launch switches on the same launch path (a cvar A/B: `-dpcvars=r.Foo=0,r.Bar=1`); switches BoundHound sets itself (`-tracefile`, `-abslog`, `-ExecCmds`, `-ResX`...) are refused with `BAD_EXTRA_ARGS`. Returns `instance_id` (the run's `-InstanceId`) so UnrealInsightsMCP's `trace_targets` can find it live. `stop_standalone()` starts the analysis in the background (`analysis_started: true`); a later `analyse` waits up to 20 s for it, else returns `ANALYSIS_IN_PROGRESS` (call again). `analyse` during a capture adds `capture_running_warning`. |
 | `stop_standalone()` / `get_standalone_status()` | Control / inspect the standalone capture. `stop_standalone()` also returns `trace_file_exists` and `file_size_mb`, or a `trace_warning` if nothing was written. |
 | *(PIE)* | `start_pie()` / `stop_pie()` were removed in v2.0.0: start/stop PIE with Epic's `EditorToolset.EditorAppToolset` `StartPIE` / `StopPIE` (in-process, waits for warmup; BoundHound enables EditorToolset) or the editor's Play button. See [PIE vs Standalone](#-pie-vs-standalone). |
 
@@ -343,6 +343,21 @@ compare_baseline("arena_before")
   "scenario_note": "Scenario 'Arena wave 3, 2 min from spawn' is the label given when the baseline was saved. BoundHound doesn't verify the current run did the same work."
 }
 ```
+
+**A/B on one cvar.** Launch both runs through `start_standalone`, the variant with `extra_args`:
+
+```python
+start_standalone("vrs", "", 1920, 1080)                                              # control
+stop_standalone(); save_baseline("vrs_on", "Rendlesham walk")
+start_standalone("vrs", "", 1920, 1080, False, "-dpcvars=r.VRS.ContrastAdaptiveShading=0")
+stop_standalone(); compare_baseline("vrs_on")
+```
+
+The compare names the launch cvars (`none` vs `r.VRS.ContrastAdaptiveShading=0`) as the change under test,
+and warns when the runs' **scalability** differs (read from each log's `Applying CVar settings from Section
+[ShadowQuality@3] File [Scalability]` lines). Don't hand-launch the game for an A/B: the editor writes
+`PIEGameUserSettings0` just before its own launch, so a hand launch renders at whatever quality that file
+last held.
 
 - **What a baseline holds.** A capture baseline: average / p95 / worst frame, each thread's median and
   p95 (from the run's CSV), spike events, PSO hitches and log errors, plus the run's verdict. And what it

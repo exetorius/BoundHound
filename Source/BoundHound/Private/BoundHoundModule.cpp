@@ -40,9 +40,18 @@ static void GatherBoundHoundToolsetClasses(TArray<UClass*>& OutClasses)
 	}
 }
 
+// BoundHoundService.cpp: waits out a background trace analysis so it can't outlive TraceServices.
+void BoundHoundWaitForBackgroundAnalysis();
+
 class FBoundHoundModule : public IModuleInterface
 {
 public:
+	virtual void ShutdownModule() override
+	{
+		FCoreDelegates::GetOnPostEngineInit().RemoveAll(this);
+		BoundHoundWaitForBackgroundAnalysis();
+	}
+
 	virtual void StartupModule() override
 	{
 		// ToolsetRegistry needs GEditor; register now if it's already up, else defer to PostEngineInit.
