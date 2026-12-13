@@ -21,6 +21,8 @@
 #include "RenderingThread.h"   // ENQUEUE_RENDER_COMMAND
 #include "RHICommandList.h"    // FRHICommandListImmediate
 #include "Modules/ModuleManager.h"
+#include "Async/Async.h"
+#include "Misc/ScopeLock.h"
 #include "ProfilingDebugging/TraceAuxiliary.h"
 #include "ProfilingDebugging/MiscTrace.h"
 #include "PlayInEditorDataTypes.h"
@@ -415,6 +417,14 @@ static void AddCsvEventSummary(const FCsvCapture& Csv, const TSharedPtr<FJsonObj
 // still finishes in the editor -- returns at once. A re-written file changes the key.
 struct FAnalysisCacheEntry { FString Key; FString Json; };
 static TMap<FString, FAnalysisCacheEntry> GAnalysisCache;
+static FCriticalSection GAnalysisCacheLock; // the background pre-analysis (below) writes it off the game thread
+
+// Issue #33: the first Analyse / SaveBaseline / CompareBaseline on a fresh 95 s capture took 33-39 s, past
+// the 30 s MCP call limit. StopStandalone now starts that analysis in the background, so by the time the
+// caller asks, it's cached or nearly done. Game thread only: the in-flight map.
+struct FAnalysisInFlight { FString Key; TFuture<FString> Result; double Started = 0.0; };
+static TMap<FString, TSharedPtr<FAnalysisInFlight>> GAnalysisInFlight;
+static constexpr double IN_FLIGHT_WAIT_SECONDS = 20.0; // below the 30 s MCP limit
 
 static FString AnalysisCacheKey(const FString& TraceFile)
 {
@@ -427,28 +437,26 @@ static FString AnalysisCacheKey(const FString& TraceFile)
 
 static FString AnalyseTraceUncached(const FString& TraceFile);
 
-static FString AnalyseTrace(const FString& TraceFile)
+static bool CacheLookup(const FString& TraceFile, const FString& Key, FString& OutJson)
 {
-	if (!FPaths::FileExists(TraceFile))
+	FString Hit;
 	{
-		return ErrJson(TEXT("FILE_NOT_FOUND"), FString::Printf(TEXT("Trace file not found: %s"), *TraceFile));
+		FScopeLock Lock(&GAnalysisCacheLock);
+		const FAnalysisCacheEntry* E = GAnalysisCache.Find(TraceFile);
+		if (!E || E->Key != Key) return false;
+		Hit = E->Json;
 	}
-	const FString Key = AnalysisCacheKey(TraceFile);
-	if (const FAnalysisCacheEntry* Hit = GAnalysisCache.Find(TraceFile))
-	{
-		if (Hit->Key == Key)
-		{
-			TSharedPtr<FJsonObject> Obj;
-			if (FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Hit->Json), Obj) && Obj.IsValid())
-			{
-				Obj->SetBoolField(TEXT("cached"), true);
-				FString Out;
-				FJsonSerializer::Serialize(Obj.ToSharedRef(), TJsonWriterFactory<>::Create(&Out));
-				return Out;
-			}
-		}
-	}
+	TSharedPtr<FJsonObject> Obj;
+	if (!FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Hit), Obj) || !Obj.IsValid()) return false;
+	Obj->SetBoolField(TEXT("cached"), true);
+	OutJson.Reset();
+	FJsonSerializer::Serialize(Obj.ToSharedRef(), TJsonWriterFactory<>::Create(&OutJson));
+	return true;
+}
 
+// Analyse and cache. Safe off the game thread: TraceServices analysis, file reads and JSON only.
+static FString AnalyseAndCache(const FString& TraceFile, const FString& Key)
+{
 	const double T0 = FPlatformTime::Seconds();
 	FString Json = AnalyseTraceUncached(TraceFile);
 	TSharedPtr<FJsonObject> Obj;
@@ -458,16 +466,85 @@ static FString AnalyseTrace(const FString& TraceFile)
 		Obj->SetBoolField(TEXT("cached"), false);
 		Json.Reset();
 		FJsonSerializer::Serialize(Obj.ToSharedRef(), TJsonWriterFactory<>::Create(&Json));
+		FScopeLock Lock(&GAnalysisCacheLock);
 		if (GAnalysisCache.Num() >= 16) GAnalysisCache.Reset(); // a session analyses a handful of traces
 		GAnalysisCache.Add(TraceFile, { Key, Json });
 	}
 	return Json;
 }
 
+// Start analysing a just-finished capture in the background. The process may still be flushing its trace
+// and CSV, so wait until both stop growing first; the cache key is taken after that.
+static void PrewarmAnalysis(const FString& TraceFile)
+{
+	check(IsInGameThread());
+	if (TraceFile.IsEmpty() || GAnalysisInFlight.Contains(TraceFile)) return;
+	if (!FModuleManager::LoadModulePtr<ITraceServicesModule>("TraceServices")) return; // load on the game thread
+	TSharedPtr<FAnalysisInFlight> F = MakeShared<FAnalysisInFlight>();
+	F->Started = FPlatformTime::Seconds();
+	F->Result = Async(EAsyncExecution::Thread, [TraceFile, Self = F]() -> FString
+	{
+		IFileManager& FM = IFileManager::Get();
+		const FString Csv = CsvPathForTrace(TraceFile);
+		int64 LastT = -2, LastC = -2;
+		int32 Stable = 0;
+		for (int32 I = 0; I < 60 && Stable < 3; ++I) // up to 15 s, until 0.75 s without growth
+		{
+			const int64 T = FM.FileSize(*TraceFile), C = FM.FileSize(*Csv);
+			Stable = (T == LastT && C == LastC && T > 0) ? Stable + 1 : 0;
+			LastT = T; LastC = C;
+			FPlatformProcess::Sleep(0.25f);
+		}
+		if (!FPaths::FileExists(TraceFile)) return ErrJson(TEXT("FILE_NOT_FOUND"), FString::Printf(TEXT("Trace file not found: %s"), *TraceFile));
+		const FString Key = AnalysisCacheKey(TraceFile);
+		Self->Key = Key; // read on the game thread only after the future completes
+		return AnalyseAndCache(TraceFile, Key);
+	});
+	GAnalysisInFlight.Add(TraceFile, F);
+}
+
+void BoundHoundWaitForBackgroundAnalysis()
+{
+	for (TPair<FString, TSharedPtr<FAnalysisInFlight>>& KV : GAnalysisInFlight) KV.Value->Result.Wait();
+	GAnalysisInFlight.Reset();
+}
+
+static FString AnalyseTrace(const FString& TraceFile)
+{
+	if (!FPaths::FileExists(TraceFile))
+	{
+		return ErrJson(TEXT("FILE_NOT_FOUND"), FString::Printf(TEXT("Trace file not found: %s"), *TraceFile));
+	}
+
+	// A background analysis of this trace is running (started by StopStandalone): wait for it rather than
+	// analysing twice, but return before the MCP call limit so the caller can simply call again.
+	if (const TSharedPtr<FAnalysisInFlight>* Found = GAnalysisInFlight.Find(TraceFile))
+	{
+		const TSharedPtr<FAnalysisInFlight> F = *Found;
+		if (!F->Result.WaitFor(FTimespan::FromSeconds(IN_FLIGHT_WAIT_SECONDS)))
+		{
+			return ErrJson(TEXT("ANALYSIS_IN_PROGRESS"), FString::Printf(
+				TEXT("This capture has been analysing in the background for %.0f s (started when the standalone stopped). Call again shortly: it returns at once when done."),
+				FPlatformTime::Seconds() - F->Started));
+		}
+		GAnalysisInFlight.Remove(TraceFile);
+		FString Done = F->Result.Get();
+		if (F->Key == AnalysisCacheKey(TraceFile)) return Done; // the file hasn't changed since
+	}
+
+	const FString Key = AnalysisCacheKey(TraceFile);
+	FString Cached;
+	if (CacheLookup(TraceFile, Key, Cached)) return Cached;
+	return AnalyseAndCache(TraceFile, Key);
+}
+
 static FString AnalyseTraceUncached(const FString& TraceFile)
 {
 
-	ITraceServicesModule* TraceModule = FModuleManager::LoadModulePtr<ITraceServicesModule>("TraceServices");
+	// Off the game thread (background pre-analysis) the module is only looked up: PrewarmAnalysis loaded it.
+	ITraceServicesModule* TraceModule = IsInGameThread()
+		? FModuleManager::LoadModulePtr<ITraceServicesModule>("TraceServices")
+		: FModuleManager::GetModulePtr<ITraceServicesModule>("TraceServices");
 	if (!TraceModule)
 	{
 		return ErrJson(TEXT("MODULE_NOT_FOUND"), TEXT("TraceServices module not available."));
@@ -756,6 +833,7 @@ static FString AnalyseLogs(const FString& LogFile)
 	int32 BootLinesSkipped = 0;
 	FString RunCommandLine;
 	TMap<FString, FString> RunMetadata;
+	TMap<FString, FString> RunScalability; // issue #33: group -> level, last applied wins
 
 	for (const FString& Line : Lines)
 	{
@@ -769,6 +847,7 @@ static FString AnalyseLogs(const FString& LogFile)
 		{
 			FString MetaKey, MetaValue; // issue #6: what the run ran on, from the CSV profiler's metadata lines
 			if (BoundHoundBaseline::ParseMetadataLine(Line, MetaKey, MetaValue)) RunMetadata.Add(MetaKey.ToLower(), MetaValue);
+			else if (BoundHoundBaseline::ParseScalabilityLine(Line, MetaKey, MetaValue)) RunScalability.Add(MetaKey, MetaValue);
 		}
 
 		if (!bRunStarted && BoundHoundDrilldown::LogFrameTag(Line) > 0) bRunStarted = true;
@@ -810,7 +889,8 @@ static FString AnalyseLogs(const FString& LogFile)
 	}
 
 	// Issue #6: what this run ran on (engine, platform, config, GPU, resolution, map...), for baselines.
-	const TMap<FString, FString> RunIdentity = BoundHoundBaseline::IdentityFromMetadata(RunMetadata);
+	TMap<FString, FString> RunIdentity = BoundHoundBaseline::IdentityFromMetadata(RunMetadata);
+	if (RunScalability.Num() > 0) RunIdentity.Add(TEXT("scalability"), BoundHoundBaseline::ScalabilitySummary(RunScalability));
 	if (RunIdentity.Num() > 0)
 	{
 		TSharedPtr<FJsonObject> Id = MakeShared<FJsonObject>();
@@ -1975,7 +2055,7 @@ FString UBoundHoundService::RegionEnd(const FString& Name)
 	return OkJson(R);
 }
 
-FString UBoundHoundService::Analyse(const FString& Source, const FString& File)
+static FString AnalyseImpl(const FString& Source, const FString& File)
 {
 	const FString Src = Source.IsEmpty() ? TEXT("both") : Source.ToLower();
 
@@ -2016,7 +2096,21 @@ FString UBoundHoundService::Analyse(const FString& Source, const FString& File)
 	return AnalyseBoth(TraceFile, LogFile);
 }
 
-FString UBoundHoundService::StartStandalone(const FString& Name, const FString& Channels, int32 ResX, int32 ResY, bool bFullscreen)
+FString UBoundHoundService::Analyse(const FString& Source, const FString& File)
+{
+	FString Json = AnalyseImpl(Source, File);
+	if (!GStandaloneRunning) return Json;
+	// Issue #33: analysing while a capture runs loads the CPU under the measured run. Not refused (an older
+	// trace may be what's wanted), but said, so the numbers of the running capture aren't trusted blindly.
+	TSharedPtr<FJsonObject> Obj;
+	if (!FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Json), Obj) || !Obj.IsValid()) return Json;
+	Obj->SetStringField(TEXT("capture_running_warning"), TEXT("A standalone capture is still running: this analysis loaded the CPU under it, so its frames from now on are not representative. Analyse after StopStandalone."));
+	Json.Reset();
+	FJsonSerializer::Serialize(Obj.ToSharedRef(), TJsonWriterFactory<>::Create(&Json));
+	return Json;
+}
+
+FString UBoundHoundService::StartStandalone(const FString& Name, const FString& Channels, int32 ResX, int32 ResY, bool bFullscreen, const FString& ExtraArgs)
 {
 	if (!GEditor) return ErrJson(TEXT("NO_EDITOR"), TEXT("GEditor not available."));
 	if (GStandaloneRunning) return ErrJson(TEXT("ALREADY_RUNNING"), TEXT("Standalone is already running. Call StopStandalone first."));
@@ -2024,6 +2118,9 @@ FString UBoundHoundService::StartStandalone(const FString& Name, const FString& 
 	if (!Busy.IsEmpty()) return PlaySessionBusyError(Busy);
 	const BoundHoundVerdict::FDisplayArgs Display = BoundHoundVerdict::BuildDisplayArgs(ResX, ResY, bFullscreen);
 	if (!Display.Error.IsEmpty()) return ErrJson(TEXT("BAD_RESOLUTION"), Display.Error);
+	FString ExtraError;
+	const FString UserArgs = BoundHoundVerdict::CleanExtraLaunchArgs(ExtraArgs, ExtraError);
+	if (!ExtraError.IsEmpty()) return ErrJson(TEXT("BAD_EXTRA_ARGS"), ExtraError);
 
 	// The name goes into file names and a console command, so keep it to one token (no spaces or commas).
 	FString TraceName = Name.IsEmpty() ? TEXT("standalone_capture") : Name;
@@ -2054,15 +2151,20 @@ FString UBoundHoundService::StartStandalone(const FString& Name, const FString& 
 	// covers the run after load), and it runs until the process ends.
 	const FString CsvBase = FString::Printf(TEXT("%s_%s"), *TraceName, *RunStamp);
 	GLastCsvFilePath = CsvPathForTrace(TracePath);
-	FString ExtraArgs = FString::Printf(
-		TEXT("-trace=%s -tracefile=\"%s\" -abslog=\"%s\" -ExecCmds=\"CsvProfile StartFile=%s, CsvProfile Start\""),
-		*ChannelSet, *TracePath, *StandaloneLogPath, *CsvBase);
-	ExtraArgs += Display.Args; // issue #26: fixed resolution / window mode, ahead of the editor's own
+	// The editor's standalone launch already passes -messaging; a known -InstanceId lets Epic's
+	// UnrealInsightsMCP pick this run out of trace_targets and drive its live tools (bookmark, screenshot,
+	// channels) while the editor keeps the heavy analysis out of the measured process (issue #33).
+	const FGuid InstanceId = FGuid::NewGuid();
+	FString LaunchArgs = FString::Printf(
+		TEXT("-trace=%s -tracefile=\"%s\" -abslog=\"%s\" -ExecCmds=\"CsvProfile StartFile=%s, CsvProfile Start\" -InstanceId=%s"),
+		*ChannelSet, *TracePath, *StandaloneLogPath, *CsvBase, *InstanceId.ToString(EGuidFormats::DigitsWithHyphens));
+	LaunchArgs += Display.Args; // issue #26: fixed resolution / window mode, ahead of the editor's own
+	LaunchArgs += UserArgs;     // issue #33: the caller's switches (e.g. -dpcvars=) on the same launch path
 
 	FRequestPlaySessionParams P;
 	P.SessionDestination = EPlaySessionDestinationType::NewProcess;
 	P.WorldType = EPlaySessionWorldType::PlayInEditor;
-	P.AdditionalStandaloneCommandLineParameters = ExtraArgs;
+	P.AdditionalStandaloneCommandLineParameters = LaunchArgs;
 	GEditor->RequestPlaySession(P);
 	GStandaloneRunning = true;
 
@@ -2079,9 +2181,11 @@ FString UBoundHoundService::StartStandalone(const FString& Name, const FString& 
 	R->SetStringField(TEXT("log_file"),   GLastLogFilePath);
 	R->SetStringField(TEXT("csv_file"),   GLastCsvFilePath);
 	R->SetStringField(TEXT("channels"),   ChannelSet);
+	R->SetStringField(TEXT("instance_id"), InstanceId.ToString(EGuidFormats::DigitsWithHyphens));
+	if (!UserArgs.IsEmpty()) R->SetStringField(TEXT("extra_args"), UserArgs.TrimStart());
 	if (Display.ResX > 0) R->SetStringField(TEXT("resolution"), FString::Printf(TEXT("%dx%d"), Display.ResX, Display.ResY));
 	R->SetStringField(TEXT("window_mode"), Display.Mode.IsEmpty() ? FString(TEXT("editor play settings")) : Display.Mode);
-	R->SetStringField(TEXT("hint"), TEXT("Call StopStandalone when done, then Analyse to read results."));
+	R->SetStringField(TEXT("hint"), TEXT("Call StopStandalone when done, then Analyse to read results. While it runs, UnrealInsightsMCP's trace_targets lists it under instance_id (bookmarks, screenshots). Avoid Analyse / CompareBaseline until it stops: they load the CPU under the measured run."));
 	return OkJson(R);
 }
 
@@ -2137,7 +2241,16 @@ FString UBoundHoundService::StopStandalone()
 	R->SetStringField(TEXT("log_file"),   GLastLogFilePath);
 	R->SetStringField(TEXT("csv_file"),   GLastCsvFilePath);
 	R->SetBoolField(TEXT("csv_file_exists"), !GLastCsvFilePath.IsEmpty() && FM.FileExists(*GLastCsvFilePath));
-	R->SetStringField(TEXT("hint"),       TEXT("Allow a few seconds for the trace file to finalise, then call Analyse."));
+	if (bTraceExists)
+	{
+		PrewarmAnalysis(GLastTraceFilePath);
+		R->SetBoolField(TEXT("analysis_started"), true);
+		R->SetStringField(TEXT("hint"), TEXT("The trace is being analysed in the background now. Analyse / SaveBaseline / CompareBaseline return it when done (or ANALYSIS_IN_PROGRESS: call again)."));
+	}
+	else
+	{
+		R->SetStringField(TEXT("hint"), TEXT("Allow a few seconds for the trace file to finalise, then call Analyse."));
+	}
 	return OkJson(R);
 }
 
@@ -2218,6 +2331,8 @@ static bool BuildSnapshot(const FString& Source, const FString& File, BoundHound
 	}
 
 	const TSharedPtr<FJsonObject> AN = BLParse(UBoundHoundService::Analyse(TEXT("both"), File));
+	FString RunningWarning;
+	if (AN.IsValid() && AN->TryGetStringField(TEXT("capture_running_warning"), RunningWarning)) Notes.Add(RunningWarning);
 	const TSharedPtr<FJsonObject> Trace = BLObj(AN, TEXT("trace"));
 	const TSharedPtr<FJsonObject> Logs = BLObj(AN, TEXT("logs"));
 	if (!Trace.IsValid())
@@ -2227,8 +2342,9 @@ static bool BuildSnapshot(const FString& Source, const FString& File, BoundHound
 	}
 	if (!Trace->GetBoolField(TEXT("success")))
 	{
-		FString Msg; Trace->TryGetStringField(TEXT("error"), Msg);
-		OutError = ErrJson(TEXT("ANALYSIS_FAILED"), FString::Printf(TEXT("The capture couldn't be analysed: %s"), *Msg));
+		FString Msg, Code; Trace->TryGetStringField(TEXT("error"), Msg); Trace->TryGetStringField(TEXT("error_code"), Code);
+		OutError = Code == TEXT("ANALYSIS_IN_PROGRESS") ? ErrJson(Code, Msg)
+			: ErrJson(TEXT("ANALYSIS_FAILED"), FString::Printf(TEXT("The capture couldn't be analysed: %s"), *Msg));
 		return false;
 	}
 	Trace->TryGetStringField(TEXT("trace_file"), S.Source);

@@ -1038,6 +1038,73 @@ bool FBoundHoundBaselineIdentityTest::RunTest(const FString&)
 }
 
 // ---------------------------------------------------------------------------
+// Cvar A/B launches + scalability in baselines (issue #33)
+// ---------------------------------------------------------------------------
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FBoundHoundExtraArgsTest,
+	"BoundHound.Standalone.ExtraArgs", kBHTestFlags)
+bool FBoundHoundExtraArgsTest::RunTest(const FString&)
+{
+	using namespace BoundHoundVerdict;
+	FString Err;
+	TestEqual(TEXT("empty -> nothing"), CleanExtraLaunchArgs(TEXT("  "), Err), FString());
+	TestTrue (TEXT("empty -> no error"), Err.IsEmpty());
+	TestEqual(TEXT("dpcvars passes, with a leading space"), CleanExtraLaunchArgs(TEXT(" -dpcvars=r.VRS.ContrastAdaptiveShading=0 "), Err),
+		FString(TEXT(" -dpcvars=r.VRS.ContrastAdaptiveShading=0")));
+	TestTrue (TEXT("dpcvars -> no error"), Err.IsEmpty());
+	TestEqual(TEXT("newlines flattened"), CleanExtraLaunchArgs(TEXT("-a\n-b"), Err), FString(TEXT(" -a -b")));
+	for (const TCHAR* Bad : { TEXT("-ExecCmds=\"stat fps\""), TEXT("-tracefile=x.utrace"), TEXT("-ABSLOG=x.log"), TEXT("-ResX=1280"),
+	                          TEXT("-fullscreen"), TEXT("-trace=cpu"), TEXT("-InstanceId=1") })
+	{
+		TestEqual(*FString::Printf(TEXT("%s refused"), Bad), CleanExtraLaunchArgs(Bad, Err), FString());
+		TestFalse(*FString::Printf(TEXT("%s -> error"), Bad), Err.IsEmpty());
+	}
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FBoundHoundScalabilityTest,
+	"BoundHound.Baseline.Scalability", kBHTestFlags)
+bool FBoundHoundScalabilityTest::RunTest(const FString&)
+{
+	using namespace BoundHoundBaseline;
+	FString G, L;
+	TestTrue (TEXT("parses a real line"), ParseScalabilityLine(
+		TEXT("[2026.11.18-13.18.19:095][  0]LogConfig: Applying CVar settings from Section [ShadowQuality@3] File [Scalability]"), G, L));
+	TestEqual(TEXT("group without 'Quality'"), G, FString(TEXT("Shadow")));
+	TestEqual(TEXT("level"), L, FString(TEXT("3")));
+	TestFalse(TEXT("other ini sections ignored"), ParseScalabilityLine(
+		TEXT("LogConfig: Applying CVar settings from Section [/Script/Engine.RendererSettings] File [Engine]"), G, L));
+
+	TMap<FString, FString> Levels = { { TEXT("Shadow"), TEXT("3") }, { TEXT("AntiAliasing"), TEXT("3") } };
+	Levels.Add(TEXT("Shadow"), TEXT("1")); // applied again later: last wins
+	TestEqual(TEXT("summary sorted, last wins"), ScalabilitySummary(Levels), FString(TEXT("AntiAliasing=3 Shadow=1")));
+	TestEqual(TEXT("diff names only changed groups"), ScalabilityDiff(TEXT("AntiAliasing=3 Shadow=3"), TEXT("AntiAliasing=3 Shadow=1")),
+		FString(TEXT("Shadow 3 -> 1")));
+
+	TestEqual(TEXT("no dpcvars -> none"), LaunchCvarsFromCommandLine(TEXT("/Game/Maps/L -game -log")), FString(TEXT("none")));
+	TestEqual(TEXT("dpcvars"), LaunchCvarsFromCommandLine(TEXT("/Game/Maps/L -game -dpcvars=r.A=0,r.B=1 -log")), FString(TEXT("r.A=0,r.B=1")));
+	TestEqual(TEXT("quoted dpcvars"), LaunchCvarsFromCommandLine(TEXT("-game -DPCVars=\"r.A=0,r.B=1\" -log")), FString(TEXT("r.A=0,r.B=1")));
+
+	// An A/B: same setup, one launch cvar and the scalability differ -> soft warnings, deltas still computed.
+	FSnapshot Base = MakeCaptureSnapshot();
+	FSnapshot Cur = MakeCaptureSnapshot();
+	Base.Identity.Add(TEXT("launch_cvars"), TEXT("none"));
+	Cur.Identity.Add(TEXT("launch_cvars"), TEXT("r.VRS.ContrastAdaptiveShading=0"));
+	Base.Identity.Add(TEXT("scalability"), TEXT("GlobalIllumination=3 Shadow=3"));
+	Cur.Identity.Add(TEXT("scalability"), TEXT("GlobalIllumination=1 Shadow=3"));
+	const FComparison C = Compare(Base, Cur, false);
+	TestFalse(TEXT("soft mismatches only"), C.bHardMismatch);
+	TestFalse(TEXT("deltas computed"), C.Deltas.IsEmpty());
+	TestTrue (TEXT("scalability warning names the group"), C.Warnings.ContainsByPredicate([](const FString& W) { return W.Contains(TEXT("GlobalIllumination 3 -> 1")); }));
+	TestTrue (TEXT("launch cvars named as the change under test"), C.Warnings.ContainsByPredicate([](const FString& W) { return W.Contains(TEXT("change under test")); }));
+
+	// An older baseline without the fields doesn't warn.
+	FSnapshot Old = MakeCaptureSnapshot();
+	TestTrue (TEXT("old baseline: no mismatch"), Compare(Old, Cur, false).Mismatches.IsEmpty());
+	return true;
+}
+
+// ---------------------------------------------------------------------------
 // Memory / VRAM (issue #8)
 // ---------------------------------------------------------------------------
 

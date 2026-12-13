@@ -1,7 +1,7 @@
 {
 	"FileVersion": 3,
-	"Version": 5,
-	"VersionName": "2.0.0",
+	"Version": 6,
+	"VersionName": "2.1.0",
 	"FriendlyName": "BoundHound",
 	"Description": "Frame-rate triage for Unreal Engine 5.9. Answers 'am I CPU- or GPU-bound?' first (a ranked, confidence-rated verdict with a budget gate), then captures standalone runs and explains their worst frames, compares runs against baselines and writes a shareable report. Routes drill-down to Epic's PerfToolset and UnrealInsightsMCP. UE 5.8: use the ue5.8 branch.",
 	"Category": "Profiling",
