@@ -2365,14 +2365,14 @@ FString UBoundHoundService::StartPackaged(const FString& ExePath, const FString&
 	const FString TracePath = BuildTraceFilePath(Base) + TEXT(".utrace");
 	const FString LogDir = ProjectSavedDirAbs() / TEXT("Logs");
 	IPlatformFile::GetPlatformPhysical().CreateDirectoryTree(*LogDir);
-	const FString LogPath = LogDir / (Base + TEXT(".log"));
+	const FString RunLogPath = LogDir / (Base + TEXT(".log"));
 	const FGuid InstanceId = FGuid::NewGuid();
 	const FString Id = InstanceId.ToString(EGuidFormats::DigitsWithHyphens);
 
 	FString Args;
 	FString MapArg = Map.TrimStartAndEnd();
 	if (!MapArg.IsEmpty()) Args = MapArg + TEXT(" ");
-	Args += BoundHoundPackaged::CaptureArgs(ChannelSet, TracePath, LogPath, Base, Id, /*bMessaging*/ true);
+	Args += BoundHoundPackaged::CaptureArgs(ChannelSet, TracePath, RunLogPath, Base, Id, /*bMessaging*/ true);
 	Args += Display.Args;
 	Args += UserArgs;
 
@@ -2390,7 +2390,7 @@ FString UBoundHoundService::StartPackaged(const FString& ExePath, const FString&
 	GPackagedCsvName = Base + TEXT(".csv");
 	GPackagedGameExe = GameExe;
 	GLastTraceFilePath = TracePath;
-	GLastLogFilePath = LogPath;
+	GLastLogFilePath = RunLogPath;
 	GLastCsvFilePath = CsvPathForTrace(TracePath);
 
 	const FString Config = BoundHoundPackaged::ConfigFromExe(GameExe);
@@ -2398,10 +2398,11 @@ FString UBoundHoundService::StartPackaged(const FString& ExePath, const FString&
 	R->SetStringField(TEXT("status"), TEXT("packaged game started"));
 	R->SetStringField(TEXT("game_exe"), GameExe);
 	R->SetStringField(TEXT("config"), Config);
+	R->SetStringField(TEXT("config_source"), TEXT("exe name (StopPackaged confirms it from the run's log)"));
 	R->SetNumberField(TEXT("pid"), Pid);
 	R->SetStringField(TEXT("instance_id"), Id);
 	R->SetStringField(TEXT("trace_file"), TracePath);
-	R->SetStringField(TEXT("log_file"), LogPath);
+	R->SetStringField(TEXT("log_file"), RunLogPath);
 	R->SetStringField(TEXT("csv_file"), GLastCsvFilePath);
 	R->SetStringField(TEXT("channels"), ChannelSet);
 	if (!UserArgs.IsEmpty()) R->SetStringField(TEXT("extra_args"), UserArgs.TrimStart());
@@ -2447,10 +2448,18 @@ FString UBoundHoundService::StopPackaged()
 	}
 
 	const bool bTrace = FM.FileExists(*GLastTraceFilePath);
-	const FString Config = BoundHoundPackaged::ConfigFromExe(GPackagedGameExe);
+	// The real configuration, from the run's own log; the exe name is only a guess.
+	FString LogText, Config;
+	if (FFileHelper::LoadFileToString(LogText, *GLastLogFilePath)) Config = BoundHoundPackaged::ConfigFromLog(LogText);
+	const bool bConfigFromLog = !Config.IsEmpty();
+	if (!bConfigFromLog) Config = BoundHoundPackaged::ConfigFromExe(GPackagedGameExe);
+	const FString ConfigWarn = BoundHoundPackaged::ConfigWarning(Config);
 	TSharedPtr<FJsonObject> R = MakeShared<FJsonObject>();
 	R->SetStringField(TEXT("status"), TEXT("packaged game stopped"));
 	R->SetStringField(TEXT("stop"), Stop);
+	R->SetStringField(TEXT("config"), Config);
+	R->SetStringField(TEXT("config_source"), bConfigFromLog ? TEXT("run log") : TEXT("exe name (no log)"));
+	if (!ConfigWarn.IsEmpty()) R->SetStringField(TEXT("config_warning"), ConfigWarn);
 	R->SetStringField(TEXT("trace_file"), GLastTraceFilePath);
 	R->SetBoolField(TEXT("trace_file_exists"), bTrace);
 	if (bTrace)
@@ -2460,7 +2469,7 @@ FString UBoundHoundService::StopPackaged()
 	else
 	{
 		R->SetStringField(TEXT("trace_warning"), Config == TEXT("Shipping")
-			? BoundHoundPackaged::ConfigWarning(Config)
+			? FString(TEXT("No trace: this is a Shipping build, which compiles trace out (see config_warning)."))
 			: FString(TEXT("No trace was written. The game may have failed to start or quit before tracing began.")));
 	}
 	R->SetStringField(TEXT("log_file"), GLastLogFilePath);
@@ -2468,6 +2477,10 @@ FString UBoundHoundService::StopPackaged()
 	R->SetStringField(TEXT("csv_file"), GLastCsvFilePath);
 	R->SetBoolField(TEXT("csv_file_exists"), bCsv);
 	if (bCsv) R->SetStringField(TEXT("csv_copied_from"), Found);
+	else if (Config == TEXT("Shipping"))
+	{
+		R->SetStringField(TEXT("csv_warning"), TEXT("No CSV: this is a Shipping build, which compiles the CSV profiler out (see config_warning)."));
+	}
 	else
 	{
 		R->SetStringField(TEXT("csv_warning"), FString::Printf(TEXT("No CSV named %s found in the game's Saved/Profiling/CSV (looked in: %s). Without it analyse() has no per-thread split or bound verdict."),

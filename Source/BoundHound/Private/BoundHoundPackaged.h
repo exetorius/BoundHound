@@ -30,6 +30,18 @@ namespace BoundHoundPackaged
 		return Base.Split(TEXT("-"), &Left, nullptr) ? Left : Base;
 	}
 
+	// The configuration a run really was, from its log ("LogInit: Build Configuration: Shipping"). The exe
+	// name can't be trusted: a project can stage its Shipping exe undecorated (Corvus.exe). Empty if absent.
+	inline FString ConfigFromLog(const FString& LogText)
+	{
+		static const TCHAR* Marker = TEXT("Build Configuration: ");
+		const int32 At = LogText.Find(Marker);
+		if (At == INDEX_NONE) return FString();
+		int32 I = At + FCString::Strlen(Marker), End = I;
+		while (End < LogText.Len() && FChar::IsAlnum(LogText[End])) ++End;
+		return LogText.Mid(I, End - I);
+	}
+
 	// What a configuration can capture. Shipping compiles trace, the CSV profiler and logging out unless
 	// the target opts back in (bEnableTrace, CSV_PROFILER_ENABLE_IN_SHIPPING, bUseLoggingInShipping).
 	inline FString ConfigWarning(const FString& Config)
@@ -46,12 +58,12 @@ namespace BoundHoundPackaged
 	// The capture switches every BoundHound-launched run gets: trace to a named file, its own log, a CSV
 	// capture named after the trace, and a known -InstanceId so UnrealInsightsMCP's trace_targets finds it.
 	// bMessaging adds -messaging (the editor's standalone launch already passes it; a packaged exe needs it).
-	inline FString CaptureArgs(const FString& Channels, const FString& TracePath, const FString& LogPath,
+	inline FString CaptureArgs(const FString& Channels, const FString& TracePath, const FString& LogFilePath,
 	                           const FString& CsvName, const FString& InstanceId, bool bMessaging)
 	{
 		FString Args = FString::Printf(
 			TEXT("-trace=%s -tracefile=\"%s\" -abslog=\"%s\" -ExecCmds=\"CsvProfile StartFile=%s, CsvProfile Start\" -InstanceId=%s"),
-			*Channels, *TracePath, *LogPath, *CsvName, *InstanceId);
+			*Channels, *TracePath, *LogFilePath, *CsvName, *InstanceId);
 		if (bMessaging) Args += TEXT(" -messaging");
 		return Args;
 	}

@@ -1052,6 +1052,8 @@ bool FBoundHoundPackagedTest::RunTest(const FString&)
 	TestEqual(TEXT("bare exe = Development"), ConfigFromExe(TEXT("D:/Pkg/Windows/Corvus.exe")), FString(TEXT("Development")));
 	TestEqual(TEXT("project from suffixed exe"), ProjectFromExe(TEXT("Corvus-Win64-Test.exe")), FString(TEXT("Corvus")));
 	TestEqual(TEXT("project from bare exe"), ProjectFromExe(TEXT("D:/Pkg/Windows/Corvus.exe")), FString(TEXT("Corvus")));
+	TestEqual(TEXT("config from the run log"), ConfigFromLog(TEXT("LogInit: Engine Version: 5.9.0\nLogInit: Build Configuration: Shipping\nLogInit: Branch")), FString(TEXT("Shipping")));
+	TestTrue (TEXT("no config line -> empty"), ConfigFromLog(TEXT("LogInit: nothing")).IsEmpty());
 	TestTrue (TEXT("Test build: no warning"), ConfigWarning(TEXT("Test")).IsEmpty());
 	TestFalse(TEXT("Shipping build: warned"), ConfigWarning(TEXT("Shipping")).IsEmpty());
 
