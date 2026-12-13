@@ -17,6 +17,7 @@ from Python with no C++ required. Run everything here from the editor's Python c
 | `start_standalone(name, channels, res_x=0, res_y=0, fullscreen=False, extra_args="")` | Launch the game as a separate standalone process with a trace attached. `res_x`/`res_y` fix the resolution (one side alone follows at 16:9; `0` keeps the editor's Play settings) and `fullscreen` switches window mode, so runs are comparable; the result echoes `resolution` and `window_mode`. Writes its trace to `Saved/Profiling/<name>_<YYYYMMDD_HHMMSS>.utrace`, its own log to `Saved/Logs/<name>_<YYYYMMDD_HHMMSS>.log` (`-abslog`), and a CSV-profiler capture with per-frame thread times to `Saved/Profiling/CSV/<name>_<YYYYMMDD_HHMMSS>.csv`, so `analyse` reads this run's files, not the editor's. Spaces and commas in `name` become `_`. The `trace_file` it returns is the file that gets written; `get_standalone_status()` and `stop_standalone()` report the same path. `extra_args` appends launch switches on the same launch path (a cvar A/B: `-dpcvars=r.Foo=0,r.Bar=1`); switches BoundHound sets itself (`-tracefile`, `-abslog`, `-ExecCmds`, `-ResX`...) are refused with `BAD_EXTRA_ARGS`. Returns `instance_id` (the run's `-InstanceId`) so UnrealInsightsMCP's `trace_targets` can find it live. `stop_standalone()` starts the analysis in the background (`analysis_started: true`); a later `analyse` waits up to 20 s for it, else returns `ANALYSIS_IN_PROGRESS` (call again). `analyse` during a capture adds `capture_running_warning`. |
 | `stop_standalone()` / `get_standalone_status()` | Control / inspect the standalone capture. `stop_standalone()` also returns `trace_file_exists` and `file_size_mb`, or a `trace_warning` if nothing was written. |
 | *(PIE)* | `start_pie()` / `stop_pie()` were removed in v2.0.0: start/stop PIE with Epic's `EditorToolset.EditorAppToolset` `StartPIE` / `StopPIE` (in-process, waits for warmup; BoundHound enables EditorToolset) or the editor's Play button. See [PIE vs Standalone](#-pie-vs-standalone). |
+| `start_packaged(exe_path, name, channels, res_x=0, res_y=0, fullscreen=False, extra_args="", map="")` / `stop_packaged()` | Launch a packaged **Test** build with the same capture as a standalone run, then close it and gather its files (the CSV is copied next to the trace). See [Packaged builds](#-packaged-builds-near-shipping-numbers). |
 
 > **One play session at a time.** `start_standalone()` refuses to start while another
 > play session is running, queued, or **still ending**, and return `error_code: "PLAY_SESSION_ACTIVE"`.
@@ -316,6 +317,33 @@ small for the view, or a machine that's paging. `mem_stats()` reads all three:
   CSV: the game process's peak and median, `growth_mb` from early in the run (25-35% in, past the
   load) to the end, `notable_growth` (200 MB+ and 5%+), and the lowest free system RAM. `report()`
   shows it and lists growth as a fix.
+
+## 📦 Packaged builds (near-Shipping numbers)
+
+A standalone run uses the editor's Development binaries on uncooked content, so its absolute numbers are
+higher than a player's. For numbers close to what ships, package a **Test** build (Project Settings →
+Packaging → Build Configuration: Test). It runs like Shipping, with the same optimisations and no editor
+code, but it keeps trace, the CSV profiler and logging. Shipping compiles all three out.
+
+```python
+start_packaged("D:/Builds/Windows/Corvus.exe", "rendlesham_test", "", 1920, 1080,
+               False, "", "/Game/Maps/FirstEncounter/Rendlesham")
+# ...play the scenario in the game window...
+stop_packaged()          # closes the game like its window's close button (killed after 15 s)
+analyse()                # or save_baseline / compare_baseline
+```
+
+- `exe_path` can be the root launcher (`Corvus.exe`); BoundHound launches and tracks the real exe under
+  `Corvus/Binaries/Win64/`.
+- The trace and log go straight into this project's `Saved/`. The CSV can only go to the game's own
+  `Saved/Profiling/CSV` (next to the game, or `%LOCALAPPDATA%/<Project>/Saved` for installed builds);
+  `stop_packaged` copies it next to the trace (`csv_copied_from`) or says where it looked (`csv_warning`).
+- The result carries `config` (read from the exe name) and a `config_warning` for Shipping / Debug /
+  Development builds.
+- The game uses its own saved settings (its `GameUserSettings.ini`). The baseline records its scalability,
+  so a settings change between runs shows up in `compare_baseline`.
+- `-messaging -InstanceId` are passed, so UnrealInsightsMCP's `trace_targets` finds the run under the
+  returned `instance_id`.
 
 ## 📏 Baseline + diff
 
