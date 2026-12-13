@@ -260,4 +260,45 @@ namespace BoundHoundDrilldown
 		const FString FrameTag = Line.Mid(Second + 2, Close - Second - 2).TrimStartAndEnd();
 		return FrameTag.IsNumeric() ? FCString::Atoi(*FrameTag) : -1;
 	}
+
+	enum class ELogSeverity : uint8 { None, Warning, Error };
+
+	// Severity of one log line. The engine writes "[time][frame]Category: Error: message" (or "Warning:"),
+	// and lines without a category as "[time][frame]Error: message". Skips the bracketed prefix, then
+	// accepts the verbosity right after it or after a "Category: " made of identifier characters only, so a
+	// message that merely contains the word "Error:" further along is not counted. Case-sensitive, as the
+	// engine always writes "Error" / "Warning" / "Fatal".
+	inline ELogSeverity LogSeverity(const FString& Line)
+	{
+		int32 Start = 0;
+		while (Start < Line.Len() && Line[Start] == TEXT('['))
+		{
+			const int32 Close = Line.Find(TEXT("]"), ESearchCase::CaseSensitive, ESearchDir::FromStart, Start);
+			if (Close == INDEX_NONE) break;
+			Start = Close + 1;
+		}
+		const FString Rest = Line.Mid(Start);
+
+		auto Classify = [](const FString& S)
+		{
+			if (S.StartsWith(TEXT("Error:"), ESearchCase::CaseSensitive) || S.StartsWith(TEXT("Fatal"), ESearchCase::CaseSensitive))
+			{
+				return ELogSeverity::Error;
+			}
+			if (S.StartsWith(TEXT("Warning:"), ESearchCase::CaseSensitive)) return ELogSeverity::Warning;
+			return ELogSeverity::None;
+		};
+
+		const ELogSeverity Direct = Classify(Rest);
+		if (Direct != ELogSeverity::None) return Direct;
+
+		const int32 Colon = Rest.Find(TEXT(": "), ESearchCase::CaseSensitive);
+		if (Colon <= 0) return ELogSeverity::None;
+		for (int32 i = 0; i < Colon; ++i)
+		{
+			const TCHAR C = Rest[i];
+			if (!(FChar::IsAlnum(C) || C == TEXT('_'))) return ELogSeverity::None;
+		}
+		return Classify(Rest.Mid(Colon + 2));
+	}
 }

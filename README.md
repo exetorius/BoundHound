@@ -239,7 +239,7 @@ non-trivial change and before promoting work — one command, no editor window, 
 
 ```powershell
 # from Plugins/BoundHound/ (build the editor target first)
-./RunTests.ps1     # -> Result: succeeded=34 failed=0 notRun=0 ; exits non-zero on failure
+./RunTests.ps1     # -> Result: succeeded=35 failed=0 notRun=0 ; exits non-zero on failure
 ```
 
 Full details, coverage, and how to add a test: [`docs/TESTING.md`](docs/TESTING.md).

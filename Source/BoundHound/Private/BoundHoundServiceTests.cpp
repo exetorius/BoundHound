@@ -734,6 +734,24 @@ bool FBoundHoundLogFilterTest::RunTest(const FString&)
 	return true;
 }
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FBoundHoundLogSeverityTest,
+	"BoundHound.Drilldown.LogSeverity", kBHTestFlags)
+bool FBoundHoundLogSeverityTest::RunTest(const FString&)
+{
+	using namespace BoundHoundDrilldown;
+	// The engine's real format: "[time][frame]Category: Error: message". These were all counted as 0 before.
+	TestTrue(TEXT("category error"), LogSeverity(TEXT("[2026.11.18-13.18.33:827][  0]LogPython: Error: Traceback (most recent call last):")) == ELogSeverity::Error);
+	TestTrue(TEXT("category warning"), LogSeverity(TEXT("[2026.11.18-13.18.33:827][ 12]LogStreaming: Warning: Failed to read file")) == ELogSeverity::Warning);
+	TestTrue(TEXT("fatal is an error"), LogSeverity(TEXT("[2026.11.18-13.18.33:827][  3]LogWindows: Fatal error: [File:x.cpp]")) == ELogSeverity::Error);
+	TestTrue(TEXT("no category"), LogSeverity(TEXT("[2026.11.18-13.18.33:827][  0]Error: something")) == ELogSeverity::Error);
+	TestTrue(TEXT("no prefix (boot line)"), LogSeverity(TEXT("LogInit: Warning: Incompatible ini")) == ELogSeverity::Warning);
+	TestTrue(TEXT("display is not a problem"), LogSeverity(TEXT("[2026.11.18-13.18.33:827][  0]LogInit: Display: Error: in the text")) == ELogSeverity::None);
+	TestTrue(TEXT("plain log line"), LogSeverity(TEXT("[2026.11.18-13.18.33:827][  0]LogTemp: All good")) == ELogSeverity::None);
+	TestTrue(TEXT("lower-case is not the engine's verbosity"), LogSeverity(TEXT("LogTemp: error: lower")) == ELogSeverity::None);
+	TestTrue(TEXT("Error: deep in a message is ignored"), LogSeverity(TEXT("[a][1]LogNet: connection said Error: closed")) == ELogSeverity::None);
+	return true;
+}
+
 // ---------------------------------------------------------------------------
 // Standalone resolution (issue #26)
 // ---------------------------------------------------------------------------

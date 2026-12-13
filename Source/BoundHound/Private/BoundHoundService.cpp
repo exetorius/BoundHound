@@ -759,10 +759,10 @@ static FString AnalyseLogs(const FString& LogFile)
 
 	for (const FString& Line : Lines)
 	{
-		bool bError   = Line.Contains(TEXT("] Error:"))   || Line.Contains(TEXT(":Error:"));
-		bool bWarning = Line.Contains(TEXT("] Warning:")) || Line.Contains(TEXT(":Warning:"));
-		if (bError)   ++ErrorCount;
-		if (bWarning) ++WarningCount;
+		const BoundHoundDrilldown::ELogSeverity Severity = BoundHoundDrilldown::LogSeverity(Line);
+		const bool bError = Severity == BoundHoundDrilldown::ELogSeverity::Error;
+		if (bError) ++ErrorCount;
+		if (Severity == BoundHoundDrilldown::ELogSeverity::Warning) ++WarningCount;
 
 		if (Line.Contains(TEXT("PSO creation hitch"))) ++PSOHitches;
 		if (RunCommandLine.IsEmpty() && Line.Contains(TEXT("LogInit: Command Line:"))) RunCommandLine = Line;
@@ -1666,10 +1666,10 @@ FString UBoundHoundService::Report(const FString& Title, const FString& Source, 
 	if (bHasTrace)
 	{
 		const TCHAR* SteadyRec =
-			  Bound == TEXT("GameThread")   ? TEXT("Frame is <b>game-thread bound</b> &rarr; drill <code>stat dumpframe -root=gamethread</code> (Tick / BP / AI / anim)")
-			: Bound == TEXT("RenderThread") ? TEXT("Frame is <b>render-thread bound</b> &rarr; <code>stat scenerendering</code>; merge/instance meshes, cut dynamic lights")
-			: Bound == TEXT("RHIThread")    ? TEXT("Frame is <b>RHI-thread bound</b> &rarr; <code>stat rhi</code>; cut draw calls via instancing / HISM / Nanite")
-			: Bound == TEXT("GPU")          ? TEXT("Frame is <b>GPU bound</b> &rarr; <code>ProfileGPU</code>; shadows, Lumen, translucency, ScreenPercentage")
+			  Bound == TEXT("GameThread")   ? TEXT("Frame is <b>game-thread bound</b> &rarr; drill <code>StatsToolset.GetFrameTree</code> (PathFilter GameThread; Tick / BP / AI / anim)")
+			: Bound == TEXT("RenderThread") ? TEXT("Frame is <b>render-thread bound</b> &rarr; <code>StatsToolset.GetStatCounters(STATGROUP_SceneRendering)</code>; merge/instance meshes, cut dynamic lights")
+			: Bound == TEXT("RHIThread")    ? TEXT("Frame is <b>RHI-thread bound</b> &rarr; <code>StatsToolset.GetStatCounters(STATGROUP_RHI)</code>; cut draw calls via instancing / HISM / Nanite")
+			: Bound == TEXT("GPU")          ? TEXT("Frame is <b>GPU bound</b> &rarr; <code>GpuProfilerToolset.TriggerGPUProfile</code>; shadows, Lumen, translucency, ScreenPercentage")
 			:                                 TEXT("Profile the bottleneck thread with Unreal Insights");
 
 		H += TEXT("<h2>In-process vs Representative</h2><div class=\"card table-scroll\"><table style=\"min-width:720px\">");
