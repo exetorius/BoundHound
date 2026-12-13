@@ -5,6 +5,7 @@
 #include "BoundHoundDrilldown.h"
 #include "BoundHoundBaseline.h"
 #include "BoundHoundMemory.h"
+#include "BoundHoundPackaged.h"
 #include "ContentStreaming.h"   // texture streaming pool (issue #8)
 #include "RHIStats.h"          // FRHIMemoryStats / FTextureMemoryStats
 #include "DynamicRHI.h"        // RHIGetMemoryStats
@@ -36,6 +37,11 @@
 #include "TraceServices/Model/Threads.h"
 #include "RenderTimer.h"       // GGameThreadTime / GRenderThreadTime / GRHIThreadTime (RenderCore)
 #include "RHIGlobals.h"        // RHIGetGPUFrameCycles (RHI)
+#if PLATFORM_WINDOWS
+#include "Windows/AllowWindowsPlatformTypes.h"
+#include "Windows/WindowsHWrapper.h" // EnumWindows / PostMessage (UE-safe windows.h): a graceful close for StopPackaged
+#include "Windows/HideWindowsPlatformTypes.h"
+#endif
 
 DEFINE_LOG_CATEGORY_STATIC(LogBoundHound, Log, All);
 
@@ -49,6 +55,15 @@ static FString GLastCsvFilePath;
 static bool           GStandaloneRunning = false;
 static FProcHandle    GStandaloneProcess;
 static FDelegateHandle GStandalonePlayDelegateHandle;
+
+// A packaged build launched by StartPackaged: its own process, not a play session.
+static bool        GPackagedRunning = false;
+static FProcHandle GPackagedProcess;
+static uint32      GPackagedPid = 0;
+static FString     GPackagedCsvName;   // <name>_<stamp>.csv, written under the game's own Saved folder
+static FString     GPackagedGameExe;
+
+static bool IsCaptureRunning() { return GStandaloneRunning || GPackagedRunning; }
 
 // ---------------------------------------------------------------------------
 // JSON response helpers
@@ -2099,12 +2114,12 @@ static FString AnalyseImpl(const FString& Source, const FString& File)
 FString UBoundHoundService::Analyse(const FString& Source, const FString& File)
 {
 	FString Json = AnalyseImpl(Source, File);
-	if (!GStandaloneRunning) return Json;
+	if (!IsCaptureRunning()) return Json;
 	// Issue #33: analysing while a capture runs loads the CPU under the measured run. Not refused (an older
 	// trace may be what's wanted), but said, so the numbers of the running capture aren't trusted blindly.
 	TSharedPtr<FJsonObject> Obj;
 	if (!FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Json), Obj) || !Obj.IsValid()) return Json;
-	Obj->SetStringField(TEXT("capture_running_warning"), TEXT("A standalone capture is still running: this analysis loaded the CPU under it, so its frames from now on are not representative. Analyse after StopStandalone."));
+	Obj->SetStringField(TEXT("capture_running_warning"), TEXT("A capture is still running: this analysis loaded the CPU under it, so its frames from now on are not representative. Analyse after StopStandalone / StopPackaged."));
 	Json.Reset();
 	FJsonSerializer::Serialize(Obj.ToSharedRef(), TJsonWriterFactory<>::Create(&Json));
 	return Json;
@@ -2114,6 +2129,7 @@ FString UBoundHoundService::StartStandalone(const FString& Name, const FString& 
 {
 	if (!GEditor) return ErrJson(TEXT("NO_EDITOR"), TEXT("GEditor not available."));
 	if (GStandaloneRunning) return ErrJson(TEXT("ALREADY_RUNNING"), TEXT("Standalone is already running. Call StopStandalone first."));
+	if (GPackagedRunning) return ErrJson(TEXT("ALREADY_RUNNING"), TEXT("A packaged capture is running. Call StopPackaged first: two games at once measure each other."));
 	const FString Busy = PlaySessionBusyReason();
 	if (!Busy.IsEmpty()) return PlaySessionBusyError(Busy);
 	const BoundHoundVerdict::FDisplayArgs Display = BoundHoundVerdict::BuildDisplayArgs(ResX, ResY, bFullscreen);
@@ -2155,9 +2171,8 @@ FString UBoundHoundService::StartStandalone(const FString& Name, const FString& 
 	// UnrealInsightsMCP pick this run out of trace_targets and drive its live tools (bookmark, screenshot,
 	// channels) while the editor keeps the heavy analysis out of the measured process (issue #33).
 	const FGuid InstanceId = FGuid::NewGuid();
-	FString LaunchArgs = FString::Printf(
-		TEXT("-trace=%s -tracefile=\"%s\" -abslog=\"%s\" -ExecCmds=\"CsvProfile StartFile=%s, CsvProfile Start\" -InstanceId=%s"),
-		*ChannelSet, *TracePath, *StandaloneLogPath, *CsvBase, *InstanceId.ToString(EGuidFormats::DigitsWithHyphens));
+	FString LaunchArgs = BoundHoundPackaged::CaptureArgs(ChannelSet, TracePath, StandaloneLogPath, CsvBase,
+		InstanceId.ToString(EGuidFormats::DigitsWithHyphens), /*bMessaging*/ false);
 	LaunchArgs += Display.Args; // issue #26: fixed resolution / window mode, ahead of the editor's own
 	LaunchArgs += UserArgs;     // issue #33: the caller's switches (e.g. -dpcvars=) on the same launch path
 
@@ -2258,9 +2273,225 @@ FString UBoundHoundService::GetStandaloneStatus()
 {
 	TSharedPtr<FJsonObject> R = MakeShared<FJsonObject>();
 	R->SetBoolField(TEXT("running"), GStandaloneRunning);
+	R->SetBoolField(TEXT("packaged_running"), GPackagedRunning);
+	if (GPackagedRunning)
+	{
+		R->SetNumberField(TEXT("packaged_pid"), GPackagedPid);
+		R->SetBoolField(TEXT("packaged_alive"), GPackagedProcess.IsValid() && FPlatformProcess::IsProcRunning(GPackagedProcess));
+	}
 	R->SetStringField(TEXT("last_trace_file"), GLastTraceFilePath);
 	R->SetStringField(TEXT("last_log_file"),   GLastLogFilePath);
 	R->SetStringField(TEXT("last_csv_file"),   GLastCsvFilePath);
+	return OkJson(R);
+}
+
+// ---------------------------------------------------------------------------
+// Packaged builds (a Test build: Shipping-like, but trace / CSV / logging still compiled in)
+// ---------------------------------------------------------------------------
+
+#if PLATFORM_WINDOWS
+#include "Windows/AllowWindowsPlatformTypes.h" // DWORD / TRUE below; hidden again after the function
+#endif
+// Ask the game to quit the way closing its window does, so the engine shuts down normally: the trace is
+// flushed and the CSV capture ends cleanly. Returns false when no window of the process was found.
+static bool RequestGracefulClose(uint32 Pid)
+{
+#if PLATFORM_WINDOWS
+	struct FCtx { DWORD Pid; int32 Posted; } Ctx{ (DWORD)Pid, 0 };
+	::EnumWindows([](HWND Wnd, LPARAM Param) -> BOOL
+	{
+		FCtx* C = reinterpret_cast<FCtx*>(Param);
+		DWORD WndPid = 0;
+		::GetWindowThreadProcessId(Wnd, &WndPid);
+		if (WndPid == C->Pid && ::IsWindowVisible(Wnd) && ::GetWindow(Wnd, GW_OWNER) == nullptr)
+		{
+			::PostMessageW(Wnd, WM_CLOSE, 0, 0);
+			++C->Posted;
+		}
+		return TRUE;
+	}, reinterpret_cast<LPARAM>(&Ctx));
+	return Ctx.Posted > 0;
+#else
+	return false;
+#endif
+}
+#if PLATFORM_WINDOWS
+#include "Windows/HideWindowsPlatformTypes.h"
+#endif
+
+static FString FindPackagedCsv(const FString& GameExe, const FString& CsvName)
+{
+	IFileManager& FM = IFileManager::Get();
+	for (const FString& Dir : BoundHoundPackaged::CsvSearchDirs(GameExe, FPlatformProcess::UserSettingsDir()))
+	{
+		const FString Path = Dir / CsvName;
+		if (FM.FileExists(*Path)) return Path;
+	}
+	return FString();
+}
+
+FString UBoundHoundService::StartPackaged(const FString& ExePath, const FString& Name, const FString& Channels,
+	int32 ResX, int32 ResY, bool bFullscreen, const FString& ExtraArgs, const FString& Map)
+{
+	if (GPackagedRunning) return ErrJson(TEXT("ALREADY_RUNNING"), TEXT("A packaged capture is already running. Call StopPackaged first."));
+	if (GStandaloneRunning) return ErrJson(TEXT("ALREADY_RUNNING"), TEXT("A standalone capture is running. Call StopStandalone first: two games at once measure each other."));
+
+	FString Exe = ExePath.TrimStartAndEnd().TrimQuotes();
+	FPaths::NormalizeFilename(Exe);
+	if (Exe.IsEmpty() || !FPaths::FileExists(Exe) || !Exe.EndsWith(TEXT(".exe"), ESearchCase::IgnoreCase))
+	{
+		return ErrJson(TEXT("EXE_NOT_FOUND"), FString::Printf(TEXT("No packaged game exe at '%s'. Pass the .exe in the packaged folder (e.g. <Package>/Windows/Corvus.exe)."), *Exe));
+	}
+	// The root Corvus.exe is a launcher stub: launch (and track) the real game exe under <Root>/*/Binaries/Win64.
+	TArray<FString> Inner;
+	IFileManager::Get().FindFilesRecursive(Inner, *FPaths::GetPath(Exe), TEXT("*.exe"), true, false);
+	Inner.RemoveAll([](const FString& P) { return !P.Contains(TEXT("/Binaries/Win64/")); });
+	const FString GameExe = BoundHoundPackaged::ResolveGameExe(Exe, Inner);
+
+	const BoundHoundVerdict::FDisplayArgs Display = BoundHoundVerdict::BuildDisplayArgs(ResX, ResY, bFullscreen);
+	if (!Display.Error.IsEmpty()) return ErrJson(TEXT("BAD_RESOLUTION"), Display.Error);
+	FString ExtraError;
+	const FString UserArgs = BoundHoundVerdict::CleanExtraLaunchArgs(ExtraArgs, ExtraError);
+	if (!ExtraError.IsEmpty()) return ErrJson(TEXT("BAD_EXTRA_ARGS"), ExtraError);
+
+	FString RunName = Name.IsEmpty() ? TEXT("packaged_capture") : Name;
+	for (TCHAR& C : RunName) { if (FChar::IsWhitespace(C) || C == TEXT(',') || C == TEXT('"')) C = TEXT('_'); }
+	const FString ChannelSet = Channels.IsEmpty() ? FString(DefaultTraceChannels()) : Channels;
+	const FString Base = FString::Printf(TEXT("%s_%s"), *RunName, *FDateTime::Now().ToString(TEXT("%Y%m%d_%H%M%S")));
+
+	// Trace and log are written straight into this project's Saved folder (absolute paths), so analyse()
+	// pairs them by name. The CSV can't be placed: it goes to the game's own Saved/Profiling/CSV, and
+	// StopPackaged copies it across.
+	const FString TracePath = BuildTraceFilePath(Base) + TEXT(".utrace");
+	const FString LogDir = ProjectSavedDirAbs() / TEXT("Logs");
+	IPlatformFile::GetPlatformPhysical().CreateDirectoryTree(*LogDir);
+	const FString RunLogPath = LogDir / (Base + TEXT(".log"));
+	const FGuid InstanceId = FGuid::NewGuid();
+	const FString Id = InstanceId.ToString(EGuidFormats::DigitsWithHyphens);
+
+	FString Args;
+	FString MapArg = Map.TrimStartAndEnd();
+	if (!MapArg.IsEmpty()) Args = MapArg + TEXT(" ");
+	Args += BoundHoundPackaged::CaptureArgs(ChannelSet, TracePath, RunLogPath, Base, Id, /*bMessaging*/ true);
+	Args += Display.Args;
+	Args += UserArgs;
+
+	uint32 Pid = 0;
+	FProcHandle Proc = FPlatformProcess::CreateProc(*GameExe, *Args, /*bLaunchDetached*/ true, /*bHidden*/ false,
+		/*bReallyHidden*/ false, &Pid, /*Priority*/ 0, *FPaths::GetPath(GameExe), nullptr);
+	if (!Proc.IsValid())
+	{
+		return ErrJson(TEXT("LAUNCH_FAILED"), FString::Printf(TEXT("Couldn't start '%s'."), *GameExe));
+	}
+
+	GPackagedRunning = true;
+	GPackagedProcess = Proc;
+	GPackagedPid = Pid;
+	GPackagedCsvName = Base + TEXT(".csv");
+	GPackagedGameExe = GameExe;
+	GLastTraceFilePath = TracePath;
+	GLastLogFilePath = RunLogPath;
+	GLastCsvFilePath = CsvPathForTrace(TracePath);
+
+	const FString Config = BoundHoundPackaged::ConfigFromExe(GameExe);
+	TSharedPtr<FJsonObject> R = MakeShared<FJsonObject>();
+	R->SetStringField(TEXT("status"), TEXT("packaged game started"));
+	R->SetStringField(TEXT("game_exe"), GameExe);
+	R->SetStringField(TEXT("config"), Config);
+	R->SetStringField(TEXT("config_source"), TEXT("exe name (StopPackaged confirms it from the run's log)"));
+	R->SetNumberField(TEXT("pid"), Pid);
+	R->SetStringField(TEXT("instance_id"), Id);
+	R->SetStringField(TEXT("trace_file"), TracePath);
+	R->SetStringField(TEXT("log_file"), RunLogPath);
+	R->SetStringField(TEXT("csv_file"), GLastCsvFilePath);
+	R->SetStringField(TEXT("channels"), ChannelSet);
+	if (!UserArgs.IsEmpty()) R->SetStringField(TEXT("extra_args"), UserArgs.TrimStart());
+	if (Display.ResX > 0) R->SetStringField(TEXT("resolution"), FString::Printf(TEXT("%dx%d"), Display.ResX, Display.ResY));
+	R->SetStringField(TEXT("window_mode"), Display.Mode.IsEmpty() ? FString(TEXT("game settings")) : Display.Mode);
+	const FString Warn = BoundHoundPackaged::ConfigWarning(Config);
+	if (!Warn.IsEmpty()) R->SetStringField(TEXT("config_warning"), Warn);
+	R->SetStringField(TEXT("hint"), TEXT("Play the scenario, then StopPackaged (or quit the game yourself, then StopPackaged), then Analyse. UnrealInsightsMCP's trace_targets lists it under instance_id while it runs."));
+	return OkJson(R);
+}
+
+FString UBoundHoundService::StopPackaged()
+{
+	if (!GPackagedRunning) return ErrJson(TEXT("NOT_RUNNING"), TEXT("No packaged capture tracked. Did you call StartPackaged?"));
+
+	FString Stop = TEXT("already exited");
+	if (GPackagedProcess.IsValid() && FPlatformProcess::IsProcRunning(GPackagedProcess))
+	{
+		Stop = RequestGracefulClose(GPackagedPid) ? TEXT("closed") : TEXT("no window found");
+		const double T0 = FPlatformTime::Seconds();
+		while (FPlatformProcess::IsProcRunning(GPackagedProcess) && FPlatformTime::Seconds() - T0 < 15.0)
+		{
+			FPlatformProcess::Sleep(0.2f);
+		}
+		if (FPlatformProcess::IsProcRunning(GPackagedProcess))
+		{
+			FPlatformProcess::TerminateProc(GPackagedProcess, /*KillTree*/ true);
+			Stop = TEXT("terminated (didn't close within 15 s; the trace / CSV tail may be cut)");
+		}
+	}
+	if (GPackagedProcess.IsValid()) FPlatformProcess::CloseProc(GPackagedProcess);
+	GPackagedRunning = false;
+	GPackagedPid = 0;
+
+	// Bring the CSV next to the trace, under the name analyse() looks for.
+	IFileManager& FM = IFileManager::Get();
+	const FString Found = FindPackagedCsv(GPackagedGameExe, GPackagedCsvName);
+	bool bCsv = false;
+	if (!Found.IsEmpty())
+	{
+		FM.MakeDirectory(*FPaths::GetPath(GLastCsvFilePath), true);
+		bCsv = FM.Copy(*GLastCsvFilePath, *Found, /*Replace*/ true) == COPY_OK;
+	}
+
+	const bool bTrace = FM.FileExists(*GLastTraceFilePath);
+	// The real configuration, from the run's own log; the exe name is only a guess.
+	FString LogText, Config;
+	if (FFileHelper::LoadFileToString(LogText, *GLastLogFilePath)) Config = BoundHoundPackaged::ConfigFromLog(LogText);
+	const bool bConfigFromLog = !Config.IsEmpty();
+	if (!bConfigFromLog) Config = BoundHoundPackaged::ConfigFromExe(GPackagedGameExe);
+	const FString ConfigWarn = BoundHoundPackaged::ConfigWarning(Config);
+	TSharedPtr<FJsonObject> R = MakeShared<FJsonObject>();
+	R->SetStringField(TEXT("status"), TEXT("packaged game stopped"));
+	R->SetStringField(TEXT("stop"), Stop);
+	R->SetStringField(TEXT("config"), Config);
+	R->SetStringField(TEXT("config_source"), bConfigFromLog ? TEXT("run log") : TEXT("exe name (no log)"));
+	if (!ConfigWarn.IsEmpty()) R->SetStringField(TEXT("config_warning"), ConfigWarn);
+	R->SetStringField(TEXT("trace_file"), GLastTraceFilePath);
+	R->SetBoolField(TEXT("trace_file_exists"), bTrace);
+	if (bTrace)
+	{
+		R->SetNumberField(TEXT("file_size_mb"), FMath::RoundToDouble((double)FM.FileSize(*GLastTraceFilePath) / (1024.0 * 1024.0) * 10.0) / 10.0);
+	}
+	else
+	{
+		R->SetStringField(TEXT("trace_warning"), Config == TEXT("Shipping")
+			? FString(TEXT("No trace: this is a Shipping build, which compiles trace out (see config_warning)."))
+			: FString(TEXT("No trace was written. The game may have failed to start or quit before tracing began.")));
+	}
+	R->SetStringField(TEXT("log_file"), GLastLogFilePath);
+	R->SetBoolField(TEXT("log_file_exists"), FM.FileExists(*GLastLogFilePath));
+	R->SetStringField(TEXT("csv_file"), GLastCsvFilePath);
+	R->SetBoolField(TEXT("csv_file_exists"), bCsv);
+	if (bCsv) R->SetStringField(TEXT("csv_copied_from"), Found);
+	else if (Config == TEXT("Shipping"))
+	{
+		R->SetStringField(TEXT("csv_warning"), TEXT("No CSV: this is a Shipping build, which compiles the CSV profiler out (see config_warning)."));
+	}
+	else
+	{
+		R->SetStringField(TEXT("csv_warning"), FString::Printf(TEXT("No CSV named %s found in the game's Saved/Profiling/CSV (looked in: %s). Without it analyse() has no per-thread split or bound verdict."),
+			*GPackagedCsvName, *FString::Join(BoundHoundPackaged::CsvSearchDirs(GPackagedGameExe, FPlatformProcess::UserSettingsDir()), TEXT(", "))));
+	}
+	if (bTrace)
+	{
+		PrewarmAnalysis(GLastTraceFilePath);
+		R->SetBoolField(TEXT("analysis_started"), true);
+		R->SetStringField(TEXT("hint"), TEXT("The trace is being analysed in the background now. Analyse / SaveBaseline / CompareBaseline return it when done (or ANALYSIS_IN_PROGRESS: call again)."));
+	}
 	return OkJson(R);
 }
 

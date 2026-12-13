@@ -142,6 +142,27 @@ public:
 	UFUNCTION(BlueprintCallable, meta = (AICallable, AIAccessMode = "Execute"), Category = "BoundHound|Performance")
 	static FString StopStandalone();
 
+	/**
+	 * Launch a PACKAGED build of the game with a capture attached: the same trace, log and CSV a standalone
+	 * run gets, plus -messaging and a known -InstanceId. Package a Test build: it runs like Shipping (same
+	 * optimisations, no editor) but keeps trace, the CSV profiler and logging, which Shipping compiles out.
+	 * @param ExePath   The packaged game's .exe (the root launcher or the one under <Project>/Binaries/Win64).
+	 * @param Name      Run name (spaces/commas become '_').
+	 * @param Channels  Trace channels; empty uses the default set.
+	 * @param ResX      Window/screen width; 0 keeps the game's own settings.
+	 * @param ResY      Window/screen height; 0 derives it from ResX at 16:9.
+	 * @param bFullscreen true launches fullscreen.
+	 * @param ExtraArgs Extra switches, e.g. "-dpcvars=r.Foo=0" for an A/B (BoundHound's own are refused).
+	 * @param Map       Optional map to open, e.g. "/Game/Maps/FirstEncounter/Rendlesham"; empty = the game's default.
+	 */
+	UFUNCTION(BlueprintCallable, meta = (AICallable, AIAccessMode = "Execute"), Category = "BoundHound|Performance")
+	static FString StartPackaged(const FString& ExePath, const FString& Name = TEXT("packaged_capture"), const FString& Channels = TEXT(""),
+		int32 ResX = 0, int32 ResY = 0, bool bFullscreen = false, const FString& ExtraArgs = TEXT(""), const FString& Map = TEXT(""));
+
+	/** Close the packaged game (as closing its window does; killed after 15 s), copy its CSV next to the trace, start the analysis. */
+	UFUNCTION(BlueprintCallable, meta = (AICallable, AIAccessMode = "Execute"), Category = "BoundHound|Performance")
+	static FString StopPackaged();
+
 	/** Report whether a standalone session is running and which trace/log it is writing. */
 	UFUNCTION(BlueprintCallable, meta = (AICallable, AIAccessMode = "Read"), Category = "BoundHound|Performance")
 	static FString GetStandaloneStatus();

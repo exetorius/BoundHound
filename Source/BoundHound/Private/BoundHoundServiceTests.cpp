@@ -8,6 +8,7 @@
 #include "BoundHoundDrilldown.h"
 #include "BoundHoundBaseline.h"
 #include "BoundHoundMemory.h"
+#include "BoundHoundPackaged.h"
 #include "BoundHoundService.h"
 #include "Serialization/JsonReader.h"
 #include "Serialization/JsonSerializer.h"
@@ -1034,6 +1035,48 @@ bool FBoundHoundBaselineIdentityTest::RunTest(const FString&)
 	TestEqual(TEXT("round trip: metrics"), Back.Metrics.Num(), S.Metrics.Num());
 	TestTrue (TEXT("round trip: compares equal"), Compare(S, Back, false).Mismatches.IsEmpty());
 	TestFalse(TEXT("not a baseline -> false"), FromJson(MakeShared<FJsonObject>(), Back));
+	return true;
+}
+
+// ---------------------------------------------------------------------------
+// Packaged builds
+// ---------------------------------------------------------------------------
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FBoundHoundPackagedTest,
+	"BoundHound.Packaged.ExeAndPaths", kBHTestFlags)
+bool FBoundHoundPackagedTest::RunTest(const FString&)
+{
+	using namespace BoundHoundPackaged;
+	TestEqual(TEXT("Test config"), ConfigFromExe(TEXT("D:/Pkg/Windows/Corvus/Binaries/Win64/Corvus-Win64-Test.exe")), FString(TEXT("Test")));
+	TestEqual(TEXT("Shipping config"), ConfigFromExe(TEXT("Corvus-Win64-Shipping.exe")), FString(TEXT("Shipping")));
+	TestEqual(TEXT("bare exe = Development"), ConfigFromExe(TEXT("D:/Pkg/Windows/Corvus.exe")), FString(TEXT("Development")));
+	TestEqual(TEXT("project from suffixed exe"), ProjectFromExe(TEXT("Corvus-Win64-Test.exe")), FString(TEXT("Corvus")));
+	TestEqual(TEXT("project from bare exe"), ProjectFromExe(TEXT("D:/Pkg/Windows/Corvus.exe")), FString(TEXT("Corvus")));
+	TestEqual(TEXT("config from the run log"), ConfigFromLog(TEXT("LogInit: Engine Version: 5.9.0\nLogInit: Build Configuration: Shipping\nLogInit: Branch")), FString(TEXT("Shipping")));
+	TestTrue (TEXT("no config line -> empty"), ConfigFromLog(TEXT("LogInit: nothing")).IsEmpty());
+	TestTrue (TEXT("Test build: no warning"), ConfigWarning(TEXT("Test")).IsEmpty());
+	TestFalse(TEXT("Shipping build: warned"), ConfigWarning(TEXT("Shipping")).IsEmpty());
+
+	const TArray<FString> Inner = {
+		TEXT("D:/Pkg/Windows/Engine/Binaries/Win64/CrashReportClient.exe"),
+		TEXT("D:/Pkg/Windows/Corvus/Binaries/Win64/Corvus-Win64-Test.exe") };
+	TestEqual(TEXT("root stub -> real game exe"), ResolveGameExe(TEXT("D:/Pkg/Windows/Corvus.exe"), Inner), Inner[1]);
+	TestEqual(TEXT("real exe kept"), ResolveGameExe(Inner[1], Inner), Inner[1]);
+	TestEqual(TEXT("no match -> input"), ResolveGameExe(TEXT("D:/Pkg/Windows/Other.exe"), Inner), FString(TEXT("D:/Pkg/Windows/Other.exe")));
+
+	const TArray<FString> Dirs = CsvSearchDirs(Inner[1], TEXT("C:/Users/x/AppData/Local/"));
+	TestEqual(TEXT("two places"), Dirs.Num(), 2);
+	if (Dirs.Num() == 2)
+	{
+		TestEqual(TEXT("next to the game"), Dirs[0], FString(TEXT("D:/Pkg/Windows/Corvus/Saved/Profiling/CSV")));
+		TestEqual(TEXT("user dir"), Dirs[1], FString(TEXT("C:/Users/x/AppData/Local/Corvus/Saved/Profiling/CSV")));
+	}
+
+	const FString Args = CaptureArgs(TEXT("cpu,gpu"), TEXT("T.utrace"), TEXT("L.log"), TEXT("run_1"), TEXT("ID"), true);
+	TestTrue (TEXT("csv started under the run name"), Args.Contains(TEXT("CsvProfile StartFile=run_1, CsvProfile Start")));
+	TestTrue (TEXT("instance id"), Args.Contains(TEXT("-InstanceId=ID")));
+	TestTrue (TEXT("messaging for a packaged run"), Args.EndsWith(TEXT(" -messaging")));
+	TestFalse(TEXT("no messaging for an editor standalone"), CaptureArgs(TEXT("cpu"), TEXT("T"), TEXT("L"), TEXT("n"), TEXT("ID"), false).Contains(TEXT("-messaging")));
 	return true;
 }
 
